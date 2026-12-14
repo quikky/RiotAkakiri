@@ -1,0 +1,71 @@
+name: Build & Release Riot Akakiri
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.1)'
+        required: true
+        default: 'v1.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version from tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $clean = $tag -replace '^v', ''
+          $parts = $clean.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $fileVer = ($parts[0..3] -join '.')
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "clean=$clean" >> $env:GITHUB_OUTPUT
+          echo "file_ver=$fileVer" >> $env:GITHUB_OUTPUT
+
+      - name: Update AssemblyInfo.cs version
+        shell: pwsh
+        run: |
+          $content = @"
+          using System.Reflection;
+
+          [assembly: AssemblyTitle("Riot Akakiri")]
+          [assembly: AssemblyDescription("Riot Client Account Switcher")]
+          [assembly: AssemblyProduct("Riot Akakiri")]
+          [assembly: AssemblyVersion("${{ steps.ver.outputs.file_ver }}")]
+          [assembly: AssemblyFileVersion("${{ steps.ver.outputs.file_ver }}")]
+          [assembly: AssemblyInformationalVersion("${{ steps.ver.outputs.clean }}")]
+          "@
+          [System.IO.File]::WriteAllText("src\AssemblyInfo.cs", $content, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Build RiotAkakiri.exe
+        shell: cmd
+        run: build.bat
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist\RiotAkakiri.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  RiotAkakiri.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Riot Akakiri ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/RiotAkakiri.exe
+            dist/SHA256SUMS.txt

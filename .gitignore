@@ -1,0 +1,12 @@
+# Build output
+dist/
+bin/
+obj/
+
+# Local / user data & logs
+*.dat
+*.log
+*.tmp
+*.user
+*.suo
+.vs/
