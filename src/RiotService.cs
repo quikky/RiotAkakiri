@@ -6,7 +6,9 @@ using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Net;
+using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -71,7 +73,25 @@ namespace RiotKirikae
         static RiotService()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-            ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+        }
+
+        internal static bool ValidateLoopbackCertificate(
+            object sender,
+            X509Certificate certificate,
+            X509Chain chain,
+            SslPolicyErrors sslPolicyErrors)
+        {
+            if (sslPolicyErrors == SslPolicyErrors.None) return true;
+            HttpWebRequest req = sender as HttpWebRequest;
+            if (req != null)
+            {
+                Uri targetUri = req.Address ?? req.RequestUri;
+                if (targetUri != null && string.Equals(targetUri.Host, "127.0.0.1", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static string RiotClientDataDir
@@ -114,31 +134,78 @@ namespace RiotKirikae
             get { return Path.Combine(RiotClientConfigDir, "lockfile"); }
         }
 
-        public static string ResolveRiotClientPath(AppSettings settings)
+        private static List<string> GetReadyFixedDriveRoots()
         {
-            if (settings != null && !string.IsNullOrWhiteSpace(settings.RiotClientPath) && File.Exists(settings.RiotClientPath))
+            List<string> roots = new List<string>();
+            try
             {
-                return settings.RiotClientPath;
+                foreach (DriveInfo drive in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (drive != null && drive.DriveType == DriveType.Fixed && drive.IsReady)
+                        {
+                            roots.Add(drive.RootDirectory.FullName);
+                        }
+                    }
+                    catch { }
+                }
             }
+            catch { }
+            return roots;
+        }
+
+        private static void ReadRiotClientInstalls(out List<string> riotClientCandidates, out List<string> associatedGameDirs)
+        {
+            riotClientCandidates = new List<string>();
+            associatedGameDirs = new List<string>();
+            HashSet<string> seenRc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seenGames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             try
             {
                 string installsPath = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                     "Riot Games", "RiotClientInstalls.json");
-                if (File.Exists(installsPath))
+                if (!File.Exists(installsPath)) return;
+
+                string json = ReadFileShared(installsPath);
+                Dictionary<string, object> dict = Serializer.Deserialize<Dictionary<string, object>>(json);
+                if (dict == null) return;
+
+                string[] keys = new[] { "rc_live", "rc_default", "rc_beta" };
+                foreach (string k in keys)
                 {
-                    string json = File.ReadAllText(installsPath, Encoding.UTF8);
-                    Dictionary<string, object> dict = Serializer.Deserialize<Dictionary<string, object>>(json);
-                    if (dict != null)
+                    if (dict.ContainsKey(k) && dict[k] is string)
                     {
-                        string[] keys = new[] { "rc_live", "rc_default", "rc_beta" };
-                        foreach (string k in keys)
+                        string p = ((string)dict[k]).Replace('/', '\\').Trim();
+                        if (!string.IsNullOrEmpty(p) && seenRc.Add(p))
                         {
-                            if (dict.ContainsKey(k) && dict[k] is string)
+                            riotClientCandidates.Add(p);
+                        }
+                    }
+                }
+
+                if (dict.ContainsKey("associated_client") && dict["associated_client"] is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> assoc = (Dictionary<string, object>)dict["associated_client"];
+                    foreach (KeyValuePair<string, object> kv in assoc)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key))
+                        {
+                            string gameDir = kv.Key.Replace('/', '\\').Trim().TrimEnd('\\');
+                            if (!string.IsNullOrEmpty(gameDir) && seenGames.Add(gameDir))
                             {
-                                string p = ((string)dict[k]).Replace('/', '\\');
-                                if (File.Exists(p)) return p;
+                                associatedGameDirs.Add(gameDir);
+                            }
+                        }
+                        string rcVal = kv.Value as string;
+                        if (!string.IsNullOrWhiteSpace(rcVal))
+                        {
+                            string p = rcVal.Replace('/', '\\').Trim();
+                            if (!string.IsNullOrEmpty(p) && seenRc.Add(p))
+                            {
+                                riotClientCandidates.Add(p);
                             }
                         }
                     }
@@ -148,15 +215,130 @@ namespace RiotKirikae
             {
                 Logger.Error("Failed to parse RiotClientInstalls.json", ex);
             }
+        }
 
-            string[] fallbacks = new[]
+        internal static List<string> GetCandidateRiotGameRoots(AppSettings settings)
+        {
+            List<string> roots = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string rcDir = ResolveRiotClientInstallDir(settings);
+            if (!string.IsNullOrEmpty(rcDir))
             {
-                @"C:\Riot Games\Riot Client\RiotClientServices.exe",
-                @"D:\Riot Games\Riot Client\RiotClientServices.exe"
-            };
-            foreach (string fb in fallbacks)
+                try
+                {
+                    string parent = Path.GetDirectoryName(rcDir.TrimEnd('\\', '/'));
+                    if (!string.IsNullOrEmpty(parent) && seen.Add(parent))
+                    {
+                        roots.Add(parent);
+                    }
+                }
+                catch { }
+            }
+
+            foreach (string driveRoot in GetReadyFixedDriveRoots())
             {
-                if (File.Exists(fb)) return fb;
+                try
+                {
+                    string rg = Path.Combine(driveRoot, "Riot Games");
+                    if (seen.Add(rg))
+                    {
+                        roots.Add(rg);
+                    }
+                }
+                catch { }
+            }
+
+            return roots;
+        }
+
+        internal static string ResolveProductInstallDirFromMetadataContent(string yamlContent)
+        {
+            if (string.IsNullOrWhiteSpace(yamlContent)) return "";
+            Match m = Regex.Match(
+                yamlContent,
+                @"(?m)^\s*product_install_full_path\s*:\s*(?:""([^""]+)""|'([^']+)'|([^\s#]+))");
+            if (!m.Success) return "";
+            string raw = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
+                : (!string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[3].Value);
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            return raw.Trim().Replace('/', '\\').TrimEnd('\\');
+        }
+
+        private static string ResolveProductInstallDirFromMetadata(string productKey)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(productKey)) return "";
+                string path = Path.Combine(RiotMetadataDir, productKey, productKey + ".product_settings.yaml");
+                if (!File.Exists(path)) return "";
+                string dir = ResolveProductInstallDirFromMetadataContent(ReadFileShared(path));
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
+            }
+            catch { }
+            return "";
+        }
+
+        public static string ResolveRiotClientPath(AppSettings settings)
+        {
+            if (settings != null && !string.IsNullOrWhiteSpace(settings.RiotClientPath) && File.Exists(settings.RiotClientPath))
+            {
+                return settings.RiotClientPath;
+            }
+
+            List<string> riotClientCandidates;
+            List<string> associatedGameDirs;
+            ReadRiotClientInstalls(out riotClientCandidates, out associatedGameDirs);
+            foreach (string candidate in riotClientCandidates)
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+
+            // Running RiotClientServices process path
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("RiotClientServices");
+                if (procs != null)
+                {
+                    try
+                    {
+                        foreach (Process p in procs)
+                        {
+                            try
+                            {
+                                if (p != null && !p.HasExited && p.MainModule != null)
+                                {
+                                    string exe = p.MainModule.FileName;
+                                    if (!string.IsNullOrEmpty(exe) && File.Exists(exe)) return exe;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    finally
+                    {
+                        foreach (Process p in procs)
+                        {
+                            if (p != null) { try { p.Dispose(); } catch { } }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // Dynamic scan across all ready fixed drives
+            foreach (string driveRoot in GetReadyFixedDriveRoots())
+            {
+                string[] subPaths = new[]
+                {
+                    Path.Combine(driveRoot, "Riot Games", "Riot Client", "RiotClientServices.exe"),
+                    Path.Combine(driveRoot, "Program Files", "Riot Games", "Riot Client", "RiotClientServices.exe"),
+                    Path.Combine(driveRoot, "Program Files (x86)", "Riot Games", "Riot Client", "RiotClientServices.exe")
+                };
+                foreach (string fb in subPaths)
+                {
+                    if (File.Exists(fb)) return fb;
+                }
             }
             return "";
         }
@@ -169,6 +351,161 @@ namespace RiotKirikae
             catch { return ""; }
         }
 
+        private static bool IsTempOrBackupFile(string path)
+        {
+            string name = Path.GetFileName(path) ?? "";
+            return name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".bak", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsMeaningfulYamlValue(string val)
+        {
+            if (string.IsNullOrWhiteSpace(val)) return false;
+            string t = val.Trim();
+            if (string.Equals(t, "null", StringComparison.OrdinalIgnoreCase)) return false;
+            if (t == "~" || t == "[]" || t == "{}" || t == "\"\"" || t == "''") return false;
+            return true;
+        }
+
+        private static string UnquoteYamlScalar(string raw)
+        {
+            if (raw == null) return "";
+            string s = raw.Trim();
+            if (s.Length == 0) return "";
+            if (s[0] == '"')
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 1; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (c == '\\' && i + 1 < s.Length)
+                    {
+                        sb.Append(s[i + 1]);
+                        i++;
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        return sb.ToString();
+                    }
+                    sb.Append(c);
+                }
+                return sb.ToString();
+            }
+            if (s[0] == '\'')
+            {
+                int endIdx = s.IndexOf('\'', 1);
+                if (endIdx >= 1)
+                {
+                    return s.Substring(1, endIdx - 1);
+                }
+                return s.Substring(1).Trim();
+            }
+
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '#' && (i == 0 || char.IsWhiteSpace(s[i - 1])))
+                {
+                    s = s.Substring(0, i);
+                    break;
+                }
+            }
+            return s.Trim();
+        }
+
+        private static void RecordAuthCookie(string name, string val, ref bool hasSsid, ref bool hasSub, ref bool hasClidOrCsid)
+        {
+            if (string.IsNullOrWhiteSpace(name) || !IsMeaningfulYamlValue(val)) return;
+            string n = name.Trim().ToLowerInvariant();
+            if (n == "ssid") hasSsid = true;
+            else if (n == "sub") hasSub = true;
+            else if (n == "clid" || n == "csid") hasClidOrCsid = true;
+        }
+
+        internal static bool HasValidPrivateSettingsSession(string content)
+        {
+            if (string.IsNullOrWhiteSpace(content)) return false;
+
+            Match directSsid = Regex.Match(
+                content,
+                @"(?m)^\s*ssid\s*:\s*(?:""([^""]*)""|'([^']*)'|([^\s#]+))");
+            if (directSsid.Success)
+            {
+                string directVal = !string.IsNullOrEmpty(directSsid.Groups[1].Value) ? directSsid.Groups[1].Value
+                    : (!string.IsNullOrEmpty(directSsid.Groups[2].Value) ? directSsid.Groups[2].Value : directSsid.Groups[3].Value);
+                if (IsMeaningfulYamlValue(directVal))
+                {
+                    return true;
+                }
+            }
+
+            bool hasSsid = false;
+            bool hasSub = false;
+            bool hasClidOrCsid = false;
+
+            bool inListItem = false;
+            int itemIndent = -1;
+            string curName = "";
+            string curValue = "";
+
+            string[] lines = content.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                int indent = 0;
+                while (indent < line.Length && (line[indent] == ' ' || line[indent] == '\t')) indent++;
+                if (indent >= line.Length) continue;
+
+                string trimmed = line.Substring(indent);
+                if (trimmed.StartsWith("#")) continue;
+
+                bool startsListItem = trimmed == "-" || trimmed.StartsWith("- ") || trimmed.StartsWith("-\t");
+                if (startsListItem)
+                {
+                    if (inListItem)
+                    {
+                        RecordAuthCookie(curName, curValue, ref hasSsid, ref hasSub, ref hasClidOrCsid);
+                    }
+                    inListItem = true;
+                    itemIndent = indent;
+                    curName = "";
+                    curValue = "";
+
+                    trimmed = trimmed.Substring(1).TrimStart(' ', '\t');
+                    if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
+                }
+                else if (inListItem && indent <= itemIndent)
+                {
+                    RecordAuthCookie(curName, curValue, ref hasSsid, ref hasSub, ref hasClidOrCsid);
+                    inListItem = false;
+                    itemIndent = -1;
+                    curName = "";
+                    curValue = "";
+                }
+
+                if (inListItem)
+                {
+                    Match kvMatch = Regex.Match(trimmed, @"^([A-Za-z0-9_-]+)\s*:\s*(.*)$");
+                    if (kvMatch.Success)
+                    {
+                        string k = kvMatch.Groups[1].Value.Trim().ToLowerInvariant();
+                        string v = UnquoteYamlScalar(kvMatch.Groups[2].Value);
+                        if (k == "name") curName = v;
+                        else if (k == "value") curValue = v;
+                    }
+                }
+            }
+
+            if (inListItem)
+            {
+                RecordAuthCookie(curName, curValue, ref hasSsid, ref hasSub, ref hasClidOrCsid);
+            }
+
+            return hasSsid || (hasSub && hasClidOrCsid);
+        }
+
         public static bool HasValidLocalSessionFile()
         {
             try
@@ -176,7 +513,7 @@ namespace RiotKirikae
                 if (File.Exists(PrivateSettingsPath))
                 {
                     string content = ReadFileShared(PrivateSettingsPath);
-                    if (content.Contains("ssid") || content.Contains("clid") || content.Contains("sub") || content.Contains("tdid"))
+                    if (HasValidPrivateSettingsSession(content))
                     {
                         return true;
                     }
@@ -184,7 +521,12 @@ namespace RiotKirikae
                 if (Directory.Exists(SessionsLiveDir))
                 {
                     string[] files = Directory.GetFiles(SessionsLiveDir, "*", SearchOption.AllDirectories);
-                    if (files.Length > 0) return true;
+                    foreach (string f in files)
+                    {
+                        if (IsTempOrBackupFile(f)) continue;
+                        FileInfo fi = new FileInfo(f);
+                        if (fi.Exists && fi.Length > 0) return true;
+                    }
                 }
                 return false;
             }
@@ -263,6 +605,11 @@ namespace RiotKirikae
 
         public static GameStateCheckResult CheckActiveGameState()
         {
+            return CheckActiveGameState(null);
+        }
+
+        public static GameStateCheckResult CheckActiveGameState(AppSettings settings)
+        {
             GameStateCheckResult res = new GameStateCheckResult { IsBusy = false, Reason = "" };
 
             if (IsProcessRunning("League of Legends"))
@@ -292,7 +639,7 @@ namespace RiotKirikae
 
             try
             {
-                string phase = GetLeagueGameflowPhase();
+                string phase = GetLeagueGameflowPhase(settings);
                 if (!string.IsNullOrEmpty(phase))
                 {
                     string clean = phase.Trim().Trim('"');
@@ -330,31 +677,216 @@ namespace RiotKirikae
             return res;
         }
 
-        private static string GetLeagueGameflowPhase()
+        private static List<string> GetProcessInstallDirs(string processName)
+        {
+            List<string> dirs = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                Process[] procs = Process.GetProcessesByName(processName);
+                if (procs == null) return dirs;
+                try
+                {
+                    foreach (Process p in procs)
+                    {
+                        try
+                        {
+                            if (p != null && !p.HasExited && p.MainModule != null)
+                            {
+                                string dir = Path.GetDirectoryName(p.MainModule.FileName);
+                                if (!string.IsNullOrEmpty(dir) && seen.Add(dir))
+                                {
+                                    dirs.Add(dir);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    foreach (Process p in procs)
+                    {
+                        if (p != null) { try { p.Dispose(); } catch { } }
+                    }
+                }
+            }
+            catch { }
+            return dirs;
+        }
+
+        internal static List<string> ResolveLeagueLockfilePaths(
+            AppSettings settings,
+            string wmiExecutablePath,
+            string wmiCommandLine,
+            IEnumerable<string> processDirs,
+            string metadataInstallDir,
+            IEnumerable<string> associatedGameDirs,
+            IEnumerable<string> riotRoots)
+        {
+            List<string> candidates = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string> addDir = delegate(string dir)
+            {
+                if (string.IsNullOrWhiteSpace(dir)) return;
+                string normalized = dir.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+                if (string.IsNullOrEmpty(normalized)) return;
+                try
+                {
+                    string lockPath = Path.Combine(normalized, "lockfile");
+                    if (seen.Add(lockPath))
+                    {
+                        candidates.Add(lockPath);
+                    }
+                }
+                catch { }
+            };
+
+            // 1. WMI ExecutablePath parent directory
+            if (!string.IsNullOrWhiteSpace(wmiExecutablePath))
+            {
+                try { addDir(Path.GetDirectoryName(wmiExecutablePath.Trim().Trim('"'))); } catch { }
+            }
+
+            // 2. --install-directory=... from WMI CommandLine
+            if (!string.IsNullOrWhiteSpace(wmiCommandLine))
+            {
+                Match inst = Regex.Match(wmiCommandLine, @"--install-directory=(?:""([^""]+)""|([^\s""]+))");
+                if (inst.Success)
+                {
+                    string instDir = !string.IsNullOrEmpty(inst.Groups[1].Value)
+                        ? inst.Groups[1].Value
+                        : inst.Groups[2].Value;
+                    addDir(instDir);
+                }
+            }
+
+            // 3. Running process directories
+            if (processDirs != null)
+            {
+                foreach (string d in processDirs) addDir(d);
+            }
+
+            // 4. Product metadata install dir
+            addDir(metadataInstallDir);
+
+            // 5. Associated client dirs (prefer LoL-looking dirs first)
+            if (associatedGameDirs != null)
+            {
+                List<string> otherAssociated = new List<string>();
+                foreach (string d in associatedGameDirs)
+                {
+                    if (string.IsNullOrWhiteSpace(d)) continue;
+                    string norm = d.Trim().Replace('/', '\\').TrimEnd('\\');
+                    bool looksLikeLol = norm.IndexOf("League of Legends", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!looksLikeLol)
+                    {
+                        try { looksLikeLol = File.Exists(Path.Combine(norm, "LeagueClient.exe")); } catch { }
+                    }
+                    if (looksLikeLol) addDir(norm);
+                    else otherAssociated.Add(norm);
+                }
+                foreach (string d in otherAssociated) addDir(d);
+            }
+
+            // 6. Dynamic Riot game roots (<Root>\League of Legends\lockfile)
+            if (riotRoots != null)
+            {
+                foreach (string root in riotRoots)
+                {
+                    if (string.IsNullOrWhiteSpace(root)) continue;
+                    try { addDir(Path.Combine(root.Trim().TrimEnd('\\'), "League of Legends")); } catch { }
+                }
+            }
+
+            return candidates;
+        }
+
+        private static string GetLeagueGameflowPhase(AppSettings settings)
         {
             Process[] ux = Process.GetProcessesByName("LeagueClientUx");
-            if (ux == null || ux.Length == 0) return "";
+            if (ux == null || ux.Length == 0)
+            {
+                if (ux != null)
+                {
+                    foreach (Process p in ux)
+                    {
+                        if (p != null) { try { p.Dispose(); } catch { } }
+                    }
+                }
+                return "";
+            }
+
+            List<string> processDirs = new List<string>();
+            HashSet<string> seenProcDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (Process p in ux)
+                {
+                    try
+                    {
+                        if (p != null && !p.HasExited && p.MainModule != null)
+                        {
+                            string dir = Path.GetDirectoryName(p.MainModule.FileName);
+                            if (!string.IsNullOrEmpty(dir) && seenProcDirs.Add(dir))
+                            {
+                                processDirs.Add(dir);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                foreach (Process p in ux)
+                {
+                    if (p != null) { try { p.Dispose(); } catch { } }
+                }
+            }
+            foreach (string d in GetProcessInstallDirs("LeagueClient"))
+            {
+                if (seenProcDirs.Add(d)) processDirs.Add(d);
+            }
 
             string port = "";
             string token = "";
+            string proto = "https";
+            string wmiExePath = "";
+            string wmiCmdLine = "";
 
             try
             {
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "SELECT CommandLine FROM Win32_Process WHERE Name = 'LeagueClientUx.exe'"))
+                    "SELECT CommandLine, ExecutablePath FROM Win32_Process WHERE Name = 'LeagueClientUx.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
                 {
-                    foreach (ManagementObject obj in searcher.Get())
+                    foreach (ManagementObject obj in results)
                     {
-                        object cmdObj = obj["CommandLine"];
-                        if (cmdObj == null) continue;
-                        string cmd = cmdObj.ToString();
-                        Match mp = Regex.Match(cmd, "--app-port=([0-9]+)");
-                        Match mt = Regex.Match(cmd, "--remoting-auth-token=([^\"\\s]+)");
-                        if (mp.Success && mt.Success)
+                        try
                         {
-                            port = mp.Groups[1].Value;
-                            token = mt.Groups[1].Value;
-                            break;
+                            if (string.IsNullOrEmpty(wmiExePath) && obj["ExecutablePath"] != null)
+                            {
+                                wmiExePath = obj["ExecutablePath"].ToString();
+                            }
+                            object cmdObj = obj["CommandLine"];
+                            if (cmdObj == null) continue;
+                            string cmd = cmdObj.ToString();
+                            if (string.IsNullOrEmpty(wmiCmdLine)) wmiCmdLine = cmd;
+
+                            Match mp = Regex.Match(cmd, "--app-port=([0-9]+)");
+                            Match mt = Regex.Match(cmd, "--remoting-auth-token=([^\"\\s]+)");
+                            if (mp.Success && mt.Success)
+                            {
+                                port = mp.Groups[1].Value;
+                                token = mt.Groups[1].Value;
+                                break;
+                            }
+                        }
+                        finally
+                        {
+                            obj.Dispose();
                         }
                     }
                 }
@@ -366,26 +898,69 @@ namespace RiotKirikae
 
             if (string.IsNullOrEmpty(port) || string.IsNullOrEmpty(token))
             {
-                string lolLock = @"C:\Riot Games\League of Legends\lockfile";
-                if (File.Exists(lolLock))
+                List<string> riotClientCandidates;
+                List<string> associatedGameDirs;
+                ReadRiotClientInstalls(out riotClientCandidates, out associatedGameDirs);
+                string metadataInstallDir = ResolveProductInstallDirFromMetadata("league_of_legends.live");
+                List<string> riotRoots = GetCandidateRiotGameRoots(settings);
+
+                List<string> lockCandidates = ResolveLeagueLockfilePaths(
+                    settings,
+                    wmiExePath,
+                    wmiCmdLine,
+                    processDirs,
+                    metadataInstallDir,
+                    associatedGameDirs,
+                    riotRoots);
+
+                foreach (string lolLock in lockCandidates)
                 {
-                    string[] parts = ReadFileShared(lolLock).Trim().Split(':');
-                    if (parts.Length >= 5)
+                    if (File.Exists(lolLock))
                     {
-                        port = parts[2];
-                        token = parts[3];
+                        try
+                        {
+                            string[] parts = ReadFileShared(lolLock).Trim().Split(':');
+                            if (parts.Length >= 5 && !string.IsNullOrEmpty(parts[2]) && !string.IsNullOrEmpty(parts[3]))
+                            {
+                                port = parts[2];
+                                token = parts[3];
+                                if (!string.IsNullOrWhiteSpace(parts[4])) proto = parts[4].Trim();
+                                break;
+                            }
+                        }
+                        catch { }
                     }
                 }
             }
 
             if (string.IsNullOrEmpty(port) || string.IsNullOrEmpty(token)) return "";
-            return HttpGetLocal("https", port, token, "/lol-gameflow/v1/gameflow-phase");
+            return HttpGetLocal(proto, port, token, "/lol-gameflow/v1/gameflow-phase");
         }
 
         public static bool IsProcessRunning(string processName)
         {
-            try { return Process.GetProcessesByName(processName).Length > 0; }
+            try
+            {
+                Process[] procs = Process.GetProcessesByName(processName);
+                if (procs == null) return false;
+                bool any = procs.Length > 0;
+                foreach (Process p in procs)
+                {
+                    if (p != null) { try { p.Dispose(); } catch { } }
+                }
+                return any;
+            }
             catch { return false; }
+        }
+
+        private static List<string> GetRunningRiotProcessNames()
+        {
+            List<string> running = new List<string>();
+            foreach (string name in RiotProcessNames)
+            {
+                if (IsProcessRunning(name)) running.Add(name);
+            }
+            return running;
         }
 
         public static bool AreAnyRiotProcessesRunning()
@@ -398,8 +973,13 @@ namespace RiotKirikae
         }
 
         // Matches RiotSwitcher's kill_all + wait_until_all_dead strategy
-        public static void CloseRiotProcesses()
+        public static bool CloseRiotProcesses()
         {
+            if (!AreAnyRiotProcessesRunning())
+            {
+                return true;
+            }
+
             RunTaskkill();
             KillProcessesDirect();
 
@@ -417,7 +997,7 @@ namespace RiotKirikae
                 }
                 Thread.Sleep(pollMs);
                 elapsed += pollMs;
-                if (elapsed - lastRekill >= rekillIntervalMs)
+                if (elapsed < timeoutMs && elapsed - lastRekill >= rekillIntervalMs)
                 {
                     RunTaskkill();
                     KillProcessesDirect();
@@ -425,11 +1005,26 @@ namespace RiotKirikae
                 }
             }
 
+            List<string> remaining = GetRunningRiotProcessNames();
+            if (remaining.Count > 0)
+            {
+                Logger.Error("CloseRiotProcesses timed out; remaining processes: " + string.Join(", ", remaining.ToArray()), null);
+                return false;
+            }
+
             // Allow Windows / Vanguard OS file handles to fully flush and release
             Thread.Sleep(350);
 
+            remaining = GetRunningRiotProcessNames();
+            if (remaining.Count > 0)
+            {
+                Logger.Error("CloseRiotProcesses detected respawned processes after exit: " + string.Join(", ", remaining.ToArray()), null);
+                return false;
+            }
+
             // Sweep dead/ghost tray icons left behind by force-killed Riot Client processes
             RefreshNotificationArea();
+            return true;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -598,7 +1193,14 @@ namespace RiotKirikae
                         if (bytes != null && bytes.Length > 0)
                         {
                             bundle[kv.Key] = bytes;
-                            if (kv.Key == "private_settings") hasAuthData = true;
+                            if (string.Equals(kv.Key, "private_settings", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string yaml = Encoding.UTF8.GetString(bytes);
+                                if (HasValidPrivateSettingsSession(yaml))
+                                {
+                                    hasAuthData = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -608,11 +1210,12 @@ namespace RiotKirikae
                     string[] sessionFiles = Directory.GetFiles(SessionsLiveDir, "*", SearchOption.AllDirectories);
                     foreach (string fullPath in sessionFiles)
                     {
+                        if (IsTempOrBackupFile(fullPath)) continue;
                         try
                         {
                             string rel = MakeRelativePath(SessionsLiveDir, fullPath).Replace('\\', '/');
                             byte[] bytes = ReadAllBytesShared(fullPath);
-                            if (bytes != null)
+                            if (bytes != null && bytes.Length > 0)
                             {
                                 bundle["sessions_dir/" + rel] = bytes;
                                 hasAuthData = true;
@@ -642,7 +1245,7 @@ namespace RiotKirikae
             }
         }
 
-        // Restores all 5 RiotSwitcher session targets atomically, clearing any stale files not in the bundle
+        // Restores all 5 RiotSwitcher session targets transactionally, rolling back on failure
         public static bool RestoreSession(string accountId, AppSettings settings)
         {
             try
@@ -650,42 +1253,9 @@ namespace RiotKirikae
                 Dictionary<string, byte[]> bundle = CryptoStore.LoadSessionBundle(accountId);
                 if (bundle == null || bundle.Count == 0) return false;
 
-                // 1. Single-file targets
-                foreach (KeyValuePair<string, string> kv in GetSingleFileTargets(settings))
+                if (!RestoreSessionCore(bundle, GetSingleFileTargets(settings), SessionsLiveDir))
                 {
-                    string destPath = kv.Value;
-                    if (bundle.ContainsKey(kv.Key))
-                    {
-                        WriteFileAtomicWithRetry(destPath, bundle[kv.Key]);
-                    }
-                    else if (File.Exists(destPath))
-                    {
-                        DeleteFileWithRetry(destPath);
-                    }
-                }
-
-                // 2. Sessions directory target
-                Dictionary<string, byte[]> sessionEntries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-                const string prefix = "sessions_dir/";
-                foreach (KeyValuePair<string, byte[]> kv in bundle)
-                {
-                    if (kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        string rel = kv.Key.Substring(prefix.Length);
-                        if (!string.IsNullOrEmpty(rel) && !rel.Contains(".."))
-                        {
-                            sessionEntries[rel] = kv.Value;
-                        }
-                    }
-                }
-
-                if (sessionEntries.Count > 0)
-                {
-                    RestoreDirectoryAtomic(SessionsLiveDir, sessionEntries);
-                }
-                else if (Directory.Exists(SessionsLiveDir))
-                {
-                    DeleteDirectoryWithRetry(SessionsLiveDir);
+                    return false;
                 }
 
                 EnsureRiotClientLocale(GetSystemRiotLocale());
@@ -696,6 +1266,185 @@ namespace RiotKirikae
             {
                 Logger.Error("RestoreSession failed", ex);
                 return false;
+            }
+        }
+
+        internal static bool RestoreSessionCore(
+            Dictionary<string, byte[]> bundle,
+            Dictionary<string, string> singleTargets,
+            string sessionsLiveDir)
+        {
+            if (bundle == null || bundle.Count == 0) return false;
+
+            string sessionsTmpDir = null;
+            try
+            {
+                Dictionary<string, byte[]> sessionEntries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                const string prefix = "sessions_dir/";
+                foreach (KeyValuePair<string, byte[]> kv in bundle)
+                {
+                    if (kv.Key != null && kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string rel = kv.Key.Substring(prefix.Length);
+                        if (!string.IsNullOrEmpty(rel) && !rel.Contains("..") && !Path.IsPathRooted(rel))
+                        {
+                            sessionEntries[rel] = kv.Value ?? new byte[0];
+                        }
+                    }
+                }
+
+                // Phase 1: Snapshot pre-restore single files & stage Sessions/ directory
+                Dictionary<string, byte[]> originalFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                if (singleTargets != null)
+                {
+                    foreach (KeyValuePair<string, string> kv in singleTargets)
+                    {
+                        string destPath = kv.Value;
+                        if (string.IsNullOrEmpty(destPath) || originalFiles.ContainsKey(destPath)) continue;
+                        originalFiles[destPath] = File.Exists(destPath) ? ReadAllBytesShared(destPath) : null;
+                    }
+                }
+
+                string runId = Guid.NewGuid().ToString("N").Substring(0, 8);
+                if (sessionEntries.Count > 0)
+                {
+                    string sessionsParent = Path.GetDirectoryName(sessionsLiveDir);
+                    if (!string.IsNullOrEmpty(sessionsParent) && !Directory.Exists(sessionsParent))
+                    {
+                        Directory.CreateDirectory(sessionsParent);
+                    }
+
+                    sessionsTmpDir = sessionsLiveDir + ".tmp_" + runId;
+                    if (Directory.Exists(sessionsTmpDir)) DeleteDirectoryWithRetry(sessionsTmpDir);
+                    Directory.CreateDirectory(sessionsTmpDir);
+
+                    string tmpRootFull = Path.GetFullPath(sessionsTmpDir).TrimEnd('\\') + "\\";
+                    foreach (KeyValuePair<string, byte[]> kv in sessionEntries)
+                    {
+                        string full = Path.GetFullPath(Path.Combine(sessionsTmpDir, kv.Key.Replace('/', '\\')));
+                        if (!full.StartsWith(tmpRootFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException("Invalid session entry path: " + kv.Key);
+                        }
+                        string subDir = Path.GetDirectoryName(full);
+                        if (!string.IsNullOrEmpty(subDir) && !Directory.Exists(subDir))
+                        {
+                            Directory.CreateDirectory(subDir);
+                        }
+                        File.WriteAllBytes(full, kv.Value);
+                    }
+                }
+
+                // Phase 2: Commit with rollback on failure
+                List<string> touchedSingleFiles = new List<string>();
+                string sessionsBackupDir = null;
+                bool sessionsSwapped = false;
+
+                try
+                {
+                    if (singleTargets != null)
+                    {
+                        foreach (KeyValuePair<string, string> kv in singleTargets)
+                        {
+                            string destPath = kv.Value;
+                            if (string.IsNullOrEmpty(destPath)) continue;
+                            if (bundle.ContainsKey(kv.Key))
+                            {
+                                touchedSingleFiles.Add(destPath);
+                                WriteFileAtomicWithRetry(destPath, bundle[kv.Key]);
+                            }
+                            else if (File.Exists(destPath))
+                            {
+                                touchedSingleFiles.Add(destPath);
+                                DeleteFileWithRetry(destPath);
+                            }
+                        }
+                    }
+
+                    if (Directory.Exists(sessionsLiveDir))
+                    {
+                        sessionsBackupDir = sessionsLiveDir + ".bak_" + runId;
+                        MoveDirectoryWithRetry(sessionsLiveDir, sessionsBackupDir);
+                        sessionsSwapped = true;
+                    }
+                    if (sessionEntries.Count > 0 && !string.IsNullOrEmpty(sessionsTmpDir))
+                    {
+                        MoveDirectoryWithRetry(sessionsTmpDir, sessionsLiveDir);
+                        sessionsSwapped = true;
+                    }
+
+                    if (!string.IsNullOrEmpty(sessionsBackupDir) && Directory.Exists(sessionsBackupDir))
+                    {
+                        try
+                        {
+                            DeleteDirectoryWithRetry(sessionsBackupDir);
+                        }
+                        catch (Exception cleanEx)
+                        {
+                            Logger.Warn("Failed to clean up pre-restore Sessions backup " + sessionsBackupDir + ": " + cleanEx.Message);
+                        }
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("RestoreSession failed; rolling back to pre-restore state.", ex);
+
+                    if (sessionsSwapped)
+                    {
+                        try
+                        {
+                            if (Directory.Exists(sessionsLiveDir))
+                            {
+                                DeleteDirectoryWithRetry(sessionsLiveDir);
+                            }
+                            if (!string.IsNullOrEmpty(sessionsBackupDir) && Directory.Exists(sessionsBackupDir))
+                            {
+                                MoveDirectoryWithRetry(sessionsBackupDir, sessionsLiveDir);
+                            }
+                        }
+                        catch (Exception rbEx)
+                        {
+                            Logger.Error("Failed to roll back Sessions directory.", rbEx);
+                        }
+                    }
+
+                    for (int i = touchedSingleFiles.Count - 1; i >= 0; i--)
+                    {
+                        string destPath = touchedSingleFiles[i];
+                        try
+                        {
+                            byte[] orig = originalFiles.ContainsKey(destPath) ? originalFiles[destPath] : null;
+                            if (orig != null)
+                            {
+                                WriteFileAtomicWithRetry(destPath, orig);
+                            }
+                            else if (File.Exists(destPath))
+                            {
+                                DeleteFileWithRetry(destPath);
+                            }
+                        }
+                        catch (Exception rbEx)
+                        {
+                            Logger.Error("Failed to roll back restored file: " + destPath, rbEx);
+                        }
+                    }
+
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("RestoreSession staging failed", ex);
+                return false;
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(sessionsTmpDir) && Directory.Exists(sessionsTmpDir))
+                {
+                    try { DeleteDirectoryWithRetry(sessionsTmpDir); } catch { }
+                }
             }
         }
 
@@ -843,6 +1592,37 @@ namespace RiotKirikae
             }
         }
 
+        private static void GetGameExeSubPaths(string gameId, out string underProductDir, out string underRiotRoot)
+        {
+            switch ((gameId ?? "").ToLowerInvariant())
+            {
+                case "lol":
+                    underProductDir = "LeagueClient.exe";
+                    underRiotRoot = Path.Combine("League of Legends", "LeagueClient.exe");
+                    break;
+                case "tft":
+                    underProductDir = Path.Combine("Live", "TFTClient.exe");
+                    underRiotRoot = Path.Combine("Teamfight Tactics", Path.Combine("Live", "TFTClient.exe"));
+                    break;
+                case "valorant":
+                    underProductDir = Path.Combine("live", "VALORANT.exe");
+                    underRiotRoot = Path.Combine("VALORANT", Path.Combine("live", "VALORANT.exe"));
+                    break;
+                case "lor":
+                    underProductDir = Path.Combine("live", "LoR.exe");
+                    underRiotRoot = Path.Combine("LoR", Path.Combine("live", "LoR.exe"));
+                    break;
+                case "2xko":
+                    underProductDir = Path.Combine("live", "Lion.exe");
+                    underRiotRoot = Path.Combine("2XKO", Path.Combine("live", "Lion.exe"));
+                    break;
+                default:
+                    underProductDir = "";
+                    underRiotRoot = "";
+                    break;
+            }
+        }
+
         public static bool IsGameInstalled(GameOption game, AppSettings settings)
         {
             if (game == null) return false;
@@ -862,27 +1642,39 @@ namespace RiotKirikae
                     return true;
                 }
 
-                // Fallback check common install directories
-                string root = "";
-                string rcDir = ResolveRiotClientInstallDir(settings);
-                if (!string.IsNullOrEmpty(rcDir))
-                {
-                    root = Path.GetDirectoryName(rcDir) ?? "";
-                }
-                if (string.IsNullOrEmpty(root)) root = @"C:\Riot Games";
+                string underProductDir;
+                string underRiotRoot;
+                GetGameExeSubPaths(game.Id, out underProductDir, out underRiotRoot);
 
-                switch (game.Id.ToLowerInvariant())
+                if (!string.IsNullOrEmpty(underProductDir))
                 {
-                    case "lol":
-                        return File.Exists(Path.Combine(root, "League of Legends", "LeagueClient.exe"));
-                    case "tft":
-                        return File.Exists(Path.Combine(root, "Teamfight Tactics", "Live", "TFTClient.exe"));
-                    case "valorant":
-                        return File.Exists(Path.Combine(root, "VALORANT", "live", "VALORANT.exe"));
-                    case "lor":
-                        return File.Exists(Path.Combine(root, "LoR", "live", "LoR.exe"));
-                    case "2xko":
-                        return File.Exists(Path.Combine(root, "2XKO", "live", "Lion.exe"));
+                    string metaDir = ResolveProductInstallDirFromMetadata(key);
+                    if (!string.IsNullOrEmpty(metaDir) && File.Exists(Path.Combine(metaDir, underProductDir)))
+                    {
+                        return true;
+                    }
+
+                    List<string> riotClientCandidates;
+                    List<string> associatedGameDirs;
+                    ReadRiotClientInstalls(out riotClientCandidates, out associatedGameDirs);
+                    foreach (string dir in associatedGameDirs)
+                    {
+                        if (File.Exists(Path.Combine(dir, underProductDir)))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(underRiotRoot))
+                {
+                    foreach (string root in GetCandidateRiotGameRoots(settings))
+                    {
+                        if (File.Exists(Path.Combine(root, underRiotRoot)))
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -952,6 +1744,68 @@ namespace RiotKirikae
             return null;
         }
 
+        public static string ResolveVerifiedAutoSaveAccountId(
+            List<AccountEntry> allAccounts,
+            AppSettings settings,
+            string excludeAccountId)
+        {
+            string detected = GetCurrentLoggedInRiotId();
+            return ResolveVerifiedAutoSaveAccountId(allAccounts, settings, excludeAccountId, detected);
+        }
+
+        internal static string ResolveVerifiedAutoSaveAccountId(
+            List<AccountEntry> allAccounts,
+            AppSettings settings,
+            string excludeAccountId,
+            string detectedRiotId)
+        {
+            if (settings == null || string.IsNullOrEmpty(settings.LastActiveAccountId)) return "";
+            if (!string.IsNullOrEmpty(excludeAccountId) &&
+                string.Equals(settings.LastActiveAccountId, excludeAccountId, StringComparison.OrdinalIgnoreCase))
+            {
+                return "";
+            }
+
+            AccountEntry lastAccount = null;
+            if (allAccounts != null)
+            {
+                foreach (AccountEntry acc in allAccounts)
+                {
+                    if (acc != null && string.Equals(acc.Id, settings.LastActiveAccountId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lastAccount = acc;
+                        break;
+                    }
+                }
+            }
+
+            if (lastAccount == null)
+            {
+                Logger.Warn("Skipping auto-save: LastActiveAccountId (" + settings.LastActiveAccountId + ") not found in accounts list.");
+                return "";
+            }
+
+            if (string.IsNullOrWhiteSpace(lastAccount.RiotId))
+            {
+                Logger.Info("Skipping auto-save: LastActiveAccount has no RiotId recorded.");
+                return "";
+            }
+
+            if (string.IsNullOrWhiteSpace(detectedRiotId))
+            {
+                Logger.Info("Skipping auto-save: could not detect currently logged-in Riot ID via local API.");
+                return "";
+            }
+
+            if (string.Equals(detectedRiotId.Trim(), lastAccount.RiotId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return lastAccount.Id;
+            }
+
+            Logger.Warn("Logged-in Riot ID (" + detectedRiotId + ") does not match LastActiveAccount (" + lastAccount.RiotId + "); skipping auto-save.");
+            return "";
+        }
+
         public static SwitchResult SwitchToAccount(
             AccountEntry target,
             List<AccountEntry> allAccounts,
@@ -970,17 +1824,23 @@ namespace RiotKirikae
 
             try
             {
+                // Verify who is actually logged in BEFORE closing Riot Client (local API is unavailable once closed)
+                string verifiedSaveAccountId = ResolveVerifiedAutoSaveAccountId(allAccounts, settings, target != null ? target.Id : null);
+
                 // 1. Stop Riot Client first so file locks are released (matching RiotSwitcher)
                 if (statusCallback != null) statusCallback("Riot Client を終了中...");
-                CloseRiotProcesses();
+                if (!CloseRiotProcesses())
+                {
+                    result.Success = false;
+                    result.Message = "Riot Client またはゲームのプロセスを終了できませんでした（タイムアウト）。\nプロセスを手動で終了してから、もう一度切り替えをお試しください。";
+                    return result;
+                }
 
-                // 2. Save currently active account's session before swapping
-                if (!string.IsNullOrEmpty(settings.LastActiveAccountId) &&
-                    settings.LastActiveAccountId != target.Id &&
-                    HasValidLocalSessionFile())
+                // 2. Save currently active account's session before swapping (only if verified)
+                if (!string.IsNullOrEmpty(verifiedSaveAccountId) && HasValidLocalSessionFile())
                 {
                     if (statusCallback != null) statusCallback("現在のアカウントのセッションを保存中...");
-                    SnapshotCurrentSession(settings.LastActiveAccountId, settings);
+                    SnapshotCurrentSession(verifiedSaveAccountId, settings);
                 }
 
                 // 3. Restore target session OR clear for fresh login
@@ -989,6 +1849,12 @@ namespace RiotKirikae
                 {
                     if (statusCallback != null) statusCallback("保存済みセッションを復元中...");
                     restored = RestoreSession(target.Id, settings);
+                    if (!restored)
+                    {
+                        result.Success = false;
+                        result.Message = "保存済みセッションの復元に失敗しました。元のセッション状態に戻しました。";
+                        return result;
+                    }
                 }
                 else
                 {
@@ -1044,6 +1910,7 @@ namespace RiotKirikae
 
         public static SwitchResult LoginAndCaptureNewAccount(
             AccountEntry newAccount,
+            List<AccountEntry> allAccounts,
             AppSettings settings,
             Action<string> statusCallback,
             Func<bool> isCancelled)
@@ -1059,13 +1926,21 @@ namespace RiotKirikae
 
             try
             {
-                if (statusCallback != null) statusCallback("Riot Client を終了中...");
-                CloseRiotProcesses();
+                // Verify who is actually logged in BEFORE closing Riot Client
+                string verifiedSaveAccountId = ResolveVerifiedAutoSaveAccountId(allAccounts, settings, newAccount != null ? newAccount.Id : null);
 
-                if (!string.IsNullOrEmpty(settings.LastActiveAccountId) && HasValidLocalSessionFile())
+                if (statusCallback != null) statusCallback("Riot Client を終了中...");
+                if (!CloseRiotProcesses())
+                {
+                    result.Success = false;
+                    result.Message = "Riot Client またはゲームのプロセスを終了できませんでした（タイムアウト）。\nプロセスを手動で終了してから、もう一度お試しください。";
+                    return result;
+                }
+
+                if (!string.IsNullOrEmpty(verifiedSaveAccountId) && HasValidLocalSessionFile())
                 {
                     if (statusCallback != null) statusCallback("現在のアカウントのセッションを保存中...");
-                    SnapshotCurrentSession(settings.LastActiveAccountId, settings);
+                    SnapshotCurrentSession(verifiedSaveAccountId, settings);
                 }
 
                 if (statusCallback != null) statusCallback("新規ログイン用にセッションを初期化中...");
@@ -1189,63 +2064,66 @@ namespace RiotKirikae
                 Directory.CreateDirectory(dir);
             }
 
-            string tmpPath = destPath + ".tmp";
-            File.WriteAllBytes(tmpPath, bytes);
+            string tmpPath = destPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            try
+            {
+                using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (bytes != null && bytes.Length > 0)
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    fs.Flush(true);
+                }
 
-            for (int attempt = 0; attempt < 4; attempt++)
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(destPath))
+                        {
+                            File.Replace(tmpPath, destPath, null, true);
+                        }
+                        else
+                        {
+                            File.Move(tmpPath, destPath);
+                        }
+                        return;
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        if (File.Exists(tmpPath) && !File.Exists(destPath))
+                        {
+                            File.Move(tmpPath, destPath);
+                            return;
+                        }
+                        if (attempt == 3) throw;
+                        Thread.Sleep(150);
+                    }
+                    catch
+                    {
+                        if (attempt == 3) throw;
+                        Thread.Sleep(150);
+                    }
+                }
+            }
+            finally
             {
                 try
                 {
-                    if (File.Exists(destPath)) File.Delete(destPath);
-                    File.Move(tmpPath, destPath);
-                    return;
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
                 }
-                catch
-                {
-                    if (attempt == 3)
-                    {
-                        File.Copy(tmpPath, destPath, true);
-                        try { File.Delete(tmpPath); } catch { }
-                        return;
-                    }
-                    Thread.Sleep(150);
-                }
+                catch { }
             }
         }
 
-        private static void RestoreDirectoryAtomic(string destDir, Dictionary<string, byte[]> relFiles)
+        private static void MoveDirectoryWithRetry(string sourceDir, string destDir)
         {
-            string parent = Path.GetDirectoryName(destDir);
-            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
-            {
-                Directory.CreateDirectory(parent);
-            }
-
-            string tmpDir = destDir + "_tmp";
-            if (Directory.Exists(tmpDir)) DeleteDirectoryWithRetry(tmpDir);
-            Directory.CreateDirectory(tmpDir);
-
-            foreach (KeyValuePair<string, byte[]> kv in relFiles)
-            {
-                string full = Path.Combine(tmpDir, kv.Key.Replace('/', '\\'));
-                string subDir = Path.GetDirectoryName(full);
-                if (!string.IsNullOrEmpty(subDir) && !Directory.Exists(subDir))
-                {
-                    Directory.CreateDirectory(subDir);
-                }
-                File.WriteAllBytes(full, kv.Value);
-            }
-
-            if (Directory.Exists(destDir))
-            {
-                DeleteDirectoryWithRetry(destDir);
-            }
-
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 try
                 {
-                    Directory.Move(tmpDir, destDir);
+                    Directory.Move(sourceDir, destDir);
                     return;
                 }
                 catch
@@ -1314,11 +2192,19 @@ namespace RiotKirikae
         {
             try
             {
-                string url = string.Format("{0}://127.0.0.1:{1}{2}", proto, port, endpoint);
+                if (string.IsNullOrWhiteSpace(proto) || string.IsNullOrWhiteSpace(port)) return "";
+                string normalizedProto = proto.Trim().ToLowerInvariant();
+                if (normalizedProto != "https" && normalizedProto != "http") return "";
+                int portNum;
+                if (!int.TryParse(port.Trim(), out portNum) || portNum <= 0 || portNum > 65535) return "";
+
+                string url = string.Format("{0}://127.0.0.1:{1}{2}", normalizedProto, portNum, endpoint);
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
                 req.Timeout = 2500;
                 req.ReadWriteTimeout = 2500;
+                req.AllowAutoRedirect = false;
+                req.ServerCertificateValidationCallback = ValidateLoopbackCertificate;
                 string auth = Convert.ToBase64String(Encoding.ASCII.GetBytes("riot:" + password));
                 req.Headers["Authorization"] = "Basic " + auth;
 

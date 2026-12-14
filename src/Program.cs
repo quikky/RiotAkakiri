@@ -16,6 +16,7 @@ namespace RiotKirikae
 
         public TrayAppContext(bool startInTray)
         {
+            UpdateService.CleanupOldUpdateFiles();
             _settings = CryptoStore.LoadSettings();
             Theme.ApplyTheme(_settings.ThemeMode);
             _accounts = CryptoStore.LoadAccounts();
@@ -94,6 +95,23 @@ namespace RiotKirikae
                 _popup.ShowCentered();
                 _popup.OpenSettingsDialog();
             }));
+            UpdateInfo availUpdate = (_popup != null) ? _popup.AvailableUpdate : null;
+            if (availUpdate != null && availUpdate.IsUpdateAvailable)
+            {
+                cms.Items.Add(MakeMenuItem("アップデート可能 (v" + availUpdate.LatestVersion + ")...", false, delegate
+                {
+                    _popup.ShowCentered();
+                    _popup.PromptAndApplyUpdate(availUpdate);
+                }));
+            }
+            else
+            {
+                cms.Items.Add(MakeMenuItem("アップデートを確認...", false, delegate
+                {
+                    _popup.ShowCentered();
+                    _popup.TriggerManualUpdateCheck();
+                }));
+            }
             cms.Items.Add(MakeMenuItem("ログフォルダを開く", false, delegate
             {
                 try { Process.Start("explorer.exe", Logger.LogDir); } catch { }
@@ -123,9 +141,10 @@ namespace RiotKirikae
             Logger.Info("Riot Akakiri exiting.");
             try
             {
-                if (!string.IsNullOrEmpty(_settings.LastActiveAccountId) && RiotService.HasValidLocalSessionFile())
+                string verifiedSaveAccountId = RiotService.ResolveVerifiedAutoSaveAccountId(_accounts, _settings, null);
+                if (!string.IsNullOrEmpty(verifiedSaveAccountId) && RiotService.HasValidLocalSessionFile())
                 {
-                    RiotService.SnapshotCurrentSession(_settings.LastActiveAccountId, _settings);
+                    RiotService.SnapshotCurrentSession(verifiedSaveAccountId, _settings);
                 }
             }
             catch { }

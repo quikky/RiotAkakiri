@@ -14,6 +14,17 @@ namespace RiotKirikae
         private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
         private static readonly byte[] BundleMagic = new byte[] { (byte)'R', (byte)'K', (byte)'S', (byte)'1' };
 
+        public static bool AccountsLoadFailed { get; private set; }
+        public static string AccountsBackupPath { get; private set; }
+        public static string AccountsLoadError { get; private set; }
+
+        static CryptoStore()
+        {
+            AccountsLoadFailed = false;
+            AccountsBackupPath = "";
+            AccountsLoadError = "";
+        }
+
         private static string AccountsPath
         {
             get { return Path.Combine(Logger.AppDataDir, "accounts.dat"); }
@@ -52,35 +63,102 @@ namespace RiotKirikae
 
         public static List<AccountEntry> LoadAccounts()
         {
+            return LoadAccountsFromPath(AccountsPath);
+        }
+
+        internal static List<AccountEntry> LoadAccountsFromPath(string accountsPath)
+        {
+            AccountsLoadFailed = false;
+            AccountsBackupPath = "";
+            AccountsLoadError = "";
             try
             {
-                if (!File.Exists(AccountsPath)) return new List<AccountEntry>();
-                byte[] encrypted = File.ReadAllBytes(AccountsPath);
+                if (!File.Exists(accountsPath)) return new List<AccountEntry>();
+                byte[] encrypted = File.ReadAllBytes(accountsPath);
                 byte[] plain = ProtectedData.Unprotect(encrypted, Entropy, DataProtectionScope.CurrentUser);
                 string json = Encoding.UTF8.GetString(plain);
                 List<AccountEntry> list = Serializer.Deserialize<List<AccountEntry>>(json);
-                if (list == null) return new List<AccountEntry>();
+                if (list == null)
+                {
+                    throw new InvalidDataException("accounts.dat deserialized to null.");
+                }
                 foreach (AccountEntry acc in list)
                 {
-                    acc.HasSavedSession = HasSavedSession(acc.Id);
+                    if (acc != null)
+                    {
+                        acc.HasSavedSession = HasSavedSession(acc.Id);
+                    }
                 }
                 return list;
             }
             catch (Exception ex)
             {
                 Logger.Error("Failed to load accounts.dat", ex);
+                AccountsLoadFailed = true;
+                AccountsLoadError = ex.Message;
+                AccountsBackupPath = BackupFailedAccountsFile(accountsPath);
                 return new List<AccountEntry>();
             }
         }
 
-        public static void SaveAccounts(List<AccountEntry> accounts)
+        private static string BackupFailedAccountsFile(string accountsPath)
         {
+            try
+            {
+                if (string.IsNullOrEmpty(accountsPath) || !File.Exists(accountsPath)) return "";
+
+                string bakPath = accountsPath + ".bak";
+                if (File.Exists(bakPath))
+                {
+                    string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    bakPath = accountsPath + "." + stamp + ".bak";
+                    int seq = 1;
+                    while (File.Exists(bakPath))
+                    {
+                        bakPath = accountsPath + "." + stamp + "_" + seq + ".bak";
+                        seq++;
+                    }
+                }
+
+                try
+                {
+                    File.Move(accountsPath, bakPath);
+                }
+                catch
+                {
+                    File.Copy(accountsPath, bakPath, false);
+                }
+
+                Logger.Warn("Backed up unreadable accounts.dat to " + bakPath);
+                return bakPath;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Failed to back up unreadable accounts.dat", ex);
+                return "";
+            }
+        }
+
+        public static bool SaveAccounts(List<AccountEntry> accounts)
+        {
+            return SaveAccountsToPath(AccountsPath, accounts);
+        }
+
+        internal static bool SaveAccountsToPath(string accountsPath, List<AccountEntry> accounts)
+        {
+            if (AccountsLoadFailed)
+            {
+                Logger.Warn("SaveAccounts blocked because accounts.dat failed to load in this session (backup=" + (AccountsBackupPath ?? "") + ").");
+                return false;
+            }
+
             try
             {
                 string json = Serializer.Serialize(accounts);
                 byte[] plain = Encoding.UTF8.GetBytes(json);
                 byte[] encrypted = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
-                WriteAllBytesAtomic(AccountsPath, encrypted);
+                WriteAllBytesAtomic(accountsPath, encrypted);
+                return true;
             }
             catch (Exception ex)
             {
@@ -168,15 +246,65 @@ namespace RiotKirikae
             }
         }
 
-        private static void WriteAllBytesAtomic(string destPath, byte[] bytes)
+        internal static void WriteAllBytesAtomic(string destPath, byte[] bytes)
         {
-            string tmpPath = destPath + ".tmp";
-            File.WriteAllBytes(tmpPath, bytes);
-            if (File.Exists(destPath))
+            string dir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
-                File.Delete(destPath);
+                Directory.CreateDirectory(dir);
             }
-            File.Move(tmpPath, destPath);
+
+            string tmpPath = destPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            try
+            {
+                using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (bytes != null && bytes.Length > 0)
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    fs.Flush(true);
+                }
+
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(destPath))
+                        {
+                            File.Replace(tmpPath, destPath, null, true);
+                        }
+                        else
+                        {
+                            File.Move(tmpPath, destPath);
+                        }
+                        return;
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        if (File.Exists(tmpPath) && !File.Exists(destPath))
+                        {
+                            File.Move(tmpPath, destPath);
+                            return;
+                        }
+                        if (attempt == 2) throw;
+                        System.Threading.Thread.Sleep(100);
+                    }
+                    catch
+                    {
+                        if (attempt == 2) throw;
+                        System.Threading.Thread.Sleep(100);
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch { }
+            }
         }
 
         public static AppSettings LoadSettings()
@@ -197,16 +325,22 @@ namespace RiotKirikae
 
         public static void SaveSettings(AppSettings settings)
         {
+            if (settings == null) return;
             try
             {
-                string json = Serializer.Serialize(settings);
-                File.WriteAllText(SettingsPath, json, Encoding.UTF8);
+                SaveSettingsToPath(SettingsPath, settings);
                 ApplyAutoStart(settings.StartWithWindows);
             }
             catch (Exception ex)
             {
                 Logger.Error("Failed to save settings.json", ex);
             }
+        }
+
+        internal static void SaveSettingsToPath(string settingsPath, AppSettings settings)
+        {
+            string json = Serializer.Serialize(settings);
+            WriteAllBytesAtomic(settingsPath, Encoding.UTF8.GetBytes(json));
         }
 
         public static void ApplyAutoStart(bool enable)

@@ -27,6 +27,7 @@ namespace RiotKirikae
         public static Color TextMuted = Color.FromArgb(130, 145, 168);    // #8291a8
         public static Color Danger = Color.FromArgb(239, 68, 68);         // #ef4444
         public static Color Divider = Color.FromArgb(33, 38, 52);         // #212634
+        public static Color Switching = Color.FromArgb(245, 158, 11);     // #f59e0b (amber: switching in progress)
         public static bool IsLightTheme = false;
         public static string CurrentThemeMode = "black";
 
@@ -53,6 +54,7 @@ namespace RiotKirikae
                 TextMuted = Color.FromArgb(100, 116, 139);
                 Danger = Color.FromArgb(220, 38, 38);
                 Divider = Color.FromArgb(226, 232, 240);
+                Switching = Color.FromArgb(180, 83, 9);
             }
             else if (m == "pop")
             {
@@ -73,6 +75,7 @@ namespace RiotKirikae
                 TextMuted = Color.FromArgb(183, 148, 244);
                 Danger = Color.FromArgb(251, 113, 133);
                 Divider = Color.FromArgb(51, 36, 89);
+                Switching = Color.FromArgb(251, 146, 60);
             }
             else if (m == "color")
             {
@@ -93,6 +96,7 @@ namespace RiotKirikae
                 TextMuted = Color.FromArgb(103, 184, 206);
                 Danger = Color.FromArgb(248, 113, 113);
                 Divider = Color.FromArgb(21, 54, 79);
+                Switching = Color.FromArgb(251, 191, 36);
             }
             else
             {
@@ -113,6 +117,7 @@ namespace RiotKirikae
                 TextMuted = Color.FromArgb(130, 145, 168);
                 Danger = Color.FromArgb(239, 68, 68);
                 Divider = Color.FromArgb(33, 38, 52);
+                Switching = Color.FromArgb(245, 158, 11);
             }
         }
 
@@ -151,6 +156,33 @@ namespace RiotKirikae
             };
             control.HandleCreated += delegate { apply(); };
             if (control.IsHandleCreated) apply();
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref bool pvParam, uint fWinIni);
+
+        private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
+
+        // Respects Windows "Show animations in Windows" (reduced motion) setting
+        public static bool AnimationsEnabled()
+        {
+            try
+            {
+                bool enabled = true;
+                if (SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, ref enabled, 0)) return enabled;
+            }
+            catch { }
+            return true;
+        }
+
+        public static Color Mix(Color a, Color b, float t)
+        {
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            return Color.FromArgb(
+                (int)(a.R + (b.R - a.R) * t),
+                (int)(a.G + (b.G - a.G) * t),
+                (int)(a.B + (b.B - a.B) * t));
         }
 
         [DllImport("user32.dll")]

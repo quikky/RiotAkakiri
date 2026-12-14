@@ -100,6 +100,7 @@ namespace RiotKirikae
         public List<string> GameOrder { get; set; }
         public List<string> RankOrder { get; set; }
         public string ThemeMode { get; set; }
+        public bool AutoCheckUpdates { get; set; }
 
         public AppSettings()
         {
@@ -120,6 +121,7 @@ namespace RiotKirikae
             GameOrder = new List<string>();
             RankOrder = new List<string> { "lol", "tft", "val" };
             ThemeMode = "black";
+            AutoCheckUpdates = true;
         }
 
         public bool IsGameHidden(string gameId)

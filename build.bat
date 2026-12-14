@@ -25,6 +25,7 @@ echo Building %OUT% ...
   src\CryptoStore.cs ^
   src\RiotService.cs ^
   src\RankService.cs ^
+  src\UpdateService.cs ^
   src\Theme.cs ^
   src\ModernControls.cs ^
   src\ModernMenu.cs ^

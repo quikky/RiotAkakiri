@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -141,8 +142,13 @@ namespace RiotKirikae
         private AppSettings _settings;
         private string _detectedRiotId = "";
         private bool _isSwitching = false;
+        private string _switchingAccountId = "";
+        private Panel _switchingCard = null;
+        private Label _switchingSubLabel = null;
+        private System.Windows.Forms.Timer _switchAnimTimer;
         private bool _isFetchingRanks = false;
         private bool _isSettingsView = false;
+        private bool _loadFailNoticeShown = false;
         private bool _suppressDeactivate = false;
         private bool _autoHideOnDeactivate = false;
         private bool _hasPositioned = false;
@@ -154,6 +160,21 @@ namespace RiotKirikae
         private bool _dragActive = false;
         private Point _dragPressScreen = Point.Empty;
         private System.Windows.Forms.Timer _dragHoldTimer;
+        private Panel _updateBarPanel;
+        private Label _lblUpdateText;
+        private ModernButton _btnUpdateNow;
+        private ModernButton _btnUpdateDismiss;
+        private bool _updateBarShown = false;
+        private bool _isCheckingUpdate = false;
+        private bool _isUpdating = false;
+        private UpdateInfo _availableUpdate = null;
+        private System.Windows.Forms.Timer _startupUpdateTimer;
+        private System.Windows.Forms.Timer _periodicUpdateTimer;
+
+        public UpdateInfo AvailableUpdate
+        {
+            get { return _availableUpdate; }
+        }
 
         private Label _lblHeaderTitle;
         private ModernButton _btnRefreshRanks;
@@ -235,7 +256,7 @@ namespace RiotKirikae
 
             Label lblVersion = new Label
             {
-                Text = "v" + Application.ProductVersion,
+                Text = "v" + UpdateService.GetCurrentVersionString(),
                 Font = Theme.FontSmall,
                 ForeColor = Theme.TextMuted,
                 BackColor = Color.Transparent,
@@ -322,6 +343,63 @@ namespace RiotKirikae
                 {
                     pe.Graphics.DrawLine(div, 0, _gameBarPanel.Height - 1, _gameBarPanel.Width, _gameBarPanel.Height - 1);
                 }
+            };
+
+            // Update notification banner (shown only when a newer GitHub Release exists)
+            _updateBarPanel = new ResizablePanel
+            {
+                Dock = DockStyle.Top,
+                Height = 40,
+                BackColor = Theme.ActiveGreenBg,
+                Visible = false
+            };
+            _updateBarPanel.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (Pen accent = new Pen(Theme.ActiveGreen, 1.5f))
+                {
+                    pe.Graphics.DrawLine(accent, 0, _updateBarPanel.Height - 1, _updateBarPanel.Width, _updateBarPanel.Height - 1);
+                }
+            };
+            _lblUpdateText = new Label
+            {
+                Text = "",
+                Font = Theme.FontSmall,
+                ForeColor = Theme.TextPrimary,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(14, 0),
+                Size = new Size(Math.Max(80, Width - 118), 39),
+                AutoEllipsis = true
+            };
+            _btnUpdateNow = new ModernButton
+            {
+                Text = "更新",
+                IsPrimary = true,
+                Font = Theme.FontSmall,
+                CornerRadius = 6,
+                Size = new Size(56, 26),
+                Location = new Point(Width - 98, 7)
+            };
+            _btnUpdateNow.Click += delegate { PromptAndApplyUpdate(_availableUpdate); };
+            _btnUpdateDismiss = new ModernButton
+            {
+                GlyphType = "close",
+                CornerRadius = 6,
+                Size = new Size(26, 26),
+                Location = new Point(Width - 36, 7)
+            };
+            tt.SetToolTip(_btnUpdateDismiss, "あとで");
+            _btnUpdateDismiss.Click += delegate { HideUpdateBanner(); };
+            _updateBarPanel.Controls.Add(_lblUpdateText);
+            _updateBarPanel.Controls.Add(_btnUpdateNow);
+            _updateBarPanel.Controls.Add(_btnUpdateDismiss);
+            _updateBarPanel.SizeChanged += delegate
+            {
+                _btnUpdateDismiss.Location = new Point(_updateBarPanel.Width - 36, 7);
+                _btnUpdateNow.Location = new Point(_updateBarPanel.Width - 98, 7);
+                _lblUpdateText.Size = new Size(Math.Max(80, _updateBarPanel.Width - 118), 39);
+                _updateBarPanel.Invalidate();
             };
 
             // Status strip
@@ -429,6 +507,7 @@ namespace RiotKirikae
             Controls.Add(_settingsPanel);
             Controls.Add(_listPanel);
             Controls.Add(_lblStatus);
+            Controls.Add(_updateBarPanel);
             Controls.Add(_gameBarPanel);
             Controls.Add(header);
             Controls.Add(_settingsActionBar);
@@ -457,6 +536,35 @@ namespace RiotKirikae
             HandleCreated += delegate { Theme.ApplyModernWindowFrame(this); };
             _dragHoldTimer = new System.Windows.Forms.Timer { Interval = 220 };
             _dragHoldTimer.Tick += delegate { _dragHoldTimer.Stop(); if (_dragSourceIndex >= 0 && !_dragActive && (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left) BeginCardDrag(); };
+
+            _startupUpdateTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+            _startupUpdateTimer.Tick += delegate
+            {
+                _startupUpdateTimer.Stop();
+                if (!IsDisposed && _settings != null && _settings.AutoCheckUpdates)
+                {
+                    CheckForUpdatesAsync(false);
+                }
+            };
+            _startupUpdateTimer.Start();
+
+            _periodicUpdateTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
+            _periodicUpdateTimer.Tick += delegate
+            {
+                if (!IsDisposed && _settings != null && _settings.AutoCheckUpdates)
+                {
+                    CheckForUpdatesAsync(false);
+                }
+            };
+            _periodicUpdateTimer.Start();
+
+            FormClosed += delegate
+            {
+                if (_dragHoldTimer != null) { _dragHoldTimer.Stop(); _dragHoldTimer.Dispose(); }
+                if (_startupUpdateTimer != null) { _startupUpdateTimer.Stop(); _startupUpdateTimer.Dispose(); }
+                if (_periodicUpdateTimer != null) { _periodicUpdateTimer.Stop(); _periodicUpdateTimer.Dispose(); }
+                if (_switchAnimTimer != null) { _switchAnimTimer.Stop(); _switchAnimTimer.Dispose(); }
+            };
         }
 
         protected override void WndProc(ref Message m)
@@ -543,6 +651,7 @@ namespace RiotKirikae
             if (!_hasPositioned) { Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2); _hasPositioned = true; }
             Show();
             Activate();
+            ShowLoadFailureWarningIfNeeded();
         }
 
         public void ShowAtTray()
@@ -553,17 +662,88 @@ namespace RiotKirikae
             AdjustHeight(); if (!_hasPositioned) { Rectangle wa = Screen.PrimaryScreen.WorkingArea; Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2); _hasPositioned = true; }
             Show();
             Activate();
+            ShowLoadFailureWarningIfNeeded();
+        }
+
+        private void ShowLoadFailureWarningIfNeeded()
+        {
+            if (!CryptoStore.AccountsLoadFailed) return;
+
+            ShowStatusBanner("アカウント読込失敗: .bak に退避済（保存停止中）");
+
+            if (_loadFailNoticeShown) return;
+            _loadFailNoticeShown = true;
+
+            string msg = "アカウント一覧ファイル (accounts.dat) の読み込みまたは復号に失敗しました。\n元のデータ保護のため、このセッション中は一覧の上書き保存を停止しています。";
+            if (!string.IsNullOrEmpty(CryptoStore.AccountsBackupPath))
+            {
+                msg += "\n\n元のファイルは次の場所に退避しました:\n" + CryptoStore.AccountsBackupPath;
+            }
+            if (!string.IsNullOrEmpty(CryptoStore.AccountsLoadError))
+            {
+                msg += "\n\n詳細: " + CryptoStore.AccountsLoadError;
+            }
+
+            _suppressDeactivate = true;
+            try
+            {
+                ModernDialog.Show(this, msg, "アカウントデータの読み込みエラー", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { _suppressDeactivate = false; }
+        }
+
+        private bool SaveAccountsSafe(bool notifyIfBlocked)
+        {
+            if (CryptoStore.AccountsLoadFailed)
+            {
+                Logger.Warn("Blocked saving accounts in UI because accounts.dat failed to load.");
+                if (notifyIfBlocked)
+                {
+                    string msg = "起動時に accounts.dat の読み込みに失敗したため、データ保護のため保存を停止しています。\nアプリを再起動して元のファイルを確認してください。";
+                    if (!string.IsNullOrEmpty(CryptoStore.AccountsBackupPath))
+                    {
+                        msg += "\n\n退避ファイル:\n" + CryptoStore.AccountsBackupPath;
+                    }
+                    _suppressDeactivate = true;
+                    try
+                    {
+                        ModernDialog.Show(this, msg, "保存を停止しました", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    finally { _suppressDeactivate = false; }
+                }
+                return false;
+            }
+
+            try
+            {
+                return CryptoStore.SaveAccounts(_accounts);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("SaveAccountsSafe failed", ex);
+                if (notifyIfBlocked)
+                {
+                    _suppressDeactivate = true;
+                    try
+                    {
+                        ModernDialog.Show(this, "アカウント情報の保存に失敗しました:\n" + ex.Message, "保存エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally { _suppressDeactivate = false; }
+                }
+                return false;
+            }
         }
 
         private void AdjustHeight()
         {
             int gameBarH = (!_isSettingsView && _gameBarShown) ? 50 : 0;
+            int updateBarH = (!_isSettingsView && _updateBarShown) ? 40 : 0;
             int statusH = _statusShown ? 30 : 0;
             int newH;
             if (_settings != null && _settings.WindowHeight >= MinimumSize.Height)
             {
                 int maxH = Math.Max(MinimumSize.Height, Screen.PrimaryScreen.WorkingArea.Height - 40);
-                newH = Math.Min(maxH, _settings.WindowHeight + statusH);
+                newH = Math.Min(maxH, _settings.WindowHeight + updateBarH + statusH);
             }
             else if (_isSettingsView)
             {
@@ -578,8 +758,8 @@ namespace RiotKirikae
                     cardsTotal += (hasRank ? 82 : 62) + 8;
                 }
                 int contentHeight = (_accounts.Count == 0)
-                    ? (250 + gameBarH + statusH)
-                    : (54 + 44 + gameBarH + statusH + cardsTotal + 22);
+                    ? (250 + gameBarH + updateBarH + statusH)
+                    : (54 + 44 + gameBarH + updateBarH + statusH + cardsTotal + 22);
                 newH = Math.Min(680, Math.Max(240, contentHeight));
             }
             if (Height != newH)
@@ -746,6 +926,8 @@ namespace RiotKirikae
             _listPanel.SuspendLayout();
             _listPanel.Controls.Clear();
             _accountCards.Clear();
+            _switchingCard = null;
+            _switchingSubLabel = null;
 
             GameOption game = GameOption.FindById(_settings.LaunchGameId);
             _lblFooterGame.Text = "自動起動: " + game.Label;
@@ -795,6 +977,8 @@ namespace RiotKirikae
 
         private bool IsAccountActive(AccountEntry acc)
         {
+            // While switching, no card is "logged in": the old account is being closed
+            if (_isSwitching && !string.IsNullOrEmpty(_switchingAccountId)) return false;
             if (!string.IsNullOrEmpty(_detectedRiotId) && !string.IsNullOrEmpty(acc.RiotId))
             {
                 return string.Equals(_detectedRiotId, acc.RiotId, StringComparison.OrdinalIgnoreCase);
@@ -886,6 +1070,8 @@ namespace RiotKirikae
                 _dragSourceIndex = -1;
                 _dragCurrentIndex = -1;
                 _listPanel.Cursor = Cursors.Default;
+                // Editing/deleting accounts mid-switch could corrupt the switch; block the menu
+                if (_isSwitching) return;
                 int curIdx = _accounts.IndexOf(acc);
                 ShowAccountContextMenu(acc, curIdx >= 0 ? curIdx : 0, null);
                 return;
@@ -899,7 +1085,7 @@ namespace RiotKirikae
                     _dragSourceIndex = -1;
                     _dragCurrentIndex = -1;
                     _listPanel.Cursor = Cursors.Default;
-                    CryptoStore.SaveAccounts(_accounts);
+                    SaveAccountsSafe(true);
                     RefreshList();
                     return;
                 }
@@ -920,6 +1106,9 @@ namespace RiotKirikae
             bool hasRank = HasVisibleRank(acc);
             int cardH = hasRank ? 82 : 62;
             bool isHovered = false;
+            bool isSwitchingTarget = _isSwitching &&
+                string.Equals(_switchingAccountId, acc.Id, StringComparison.OrdinalIgnoreCase);
+            Cursor cardCursor = !_isSwitching ? Cursors.Hand : (isSwitchingTarget ? Cursors.AppStarting : Cursors.Default);
 
             Panel card = new CardPanel
             {
@@ -927,7 +1116,7 @@ namespace RiotKirikae
                 Location = new Point(16, y),
                 Size = new Size(cardW, cardH),
                 BackColor = Theme.BgWindow,
-                Cursor = Cursors.Hand
+                Cursor = cardCursor
             };
 
             card.Paint += delegate(object s, PaintEventArgs pe)
@@ -935,6 +1124,17 @@ namespace RiotKirikae
                 Graphics g = pe.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 Rectangle r = new Rectangle(0, 0, card.Width - 1, card.Height - 1);
+
+                if (isSwitchingTarget)
+                {
+                    PaintSwitchingCard(g, card, r);
+                    if (hasRank)
+                    {
+                        DrawRankBadges(g, acc, 36, 53, Math.Max(80, card.Width - 52));
+                    }
+                    return;
+                }
+
                 bool isDragged = (_dragActive && _dragCurrentIndex >= 0 && _dragCurrentIndex < _accountCards.Count && _accountCards[_dragCurrentIndex] == card);
                 Color bg = isDragged ? Color.FromArgb(36, 42, 58) : (isHovered ? Theme.BgSurfaceHover : Theme.BgSurface);
                 Color borderCol = isDragged ? Theme.Accent : (isActive ? Theme.ActiveGreen : (isHovered ? Color.FromArgb(62, 70, 94) : Theme.Border));
@@ -974,10 +1174,14 @@ namespace RiotKirikae
                 Location = new Point(36, hasRank ? 10 : 12),
                 Size = new Size(cardW - 52, 20),
                 AutoEllipsis = true,
-                Cursor = Cursors.Hand
+                Cursor = cardCursor
             };
 
             string subText = acc.GetSubTitle();
+            if (isSwitchingTarget)
+            {
+                subText = "切り替え中...";
+            }
             if (isActive)
             {
                 string loginPrefix = "\u30ED\u30B0\u30A4\u30F3\u4E2D";
@@ -987,13 +1191,18 @@ namespace RiotKirikae
             {
                 Text = subText,
                 Font = Theme.FontSmall,
-                ForeColor = isActive ? Theme.ActiveGreen : Theme.TextMuted,
+                ForeColor = isSwitchingTarget ? Theme.Switching : (isActive ? Theme.ActiveGreen : Theme.TextMuted),
                 BackColor = Color.Transparent,
                 Location = new Point(36, hasRank ? 32 : 34),
                 Size = new Size(cardW - 52, 18),
                 AutoEllipsis = true,
-                Cursor = Cursors.Hand
+                Cursor = cardCursor
             };
+            if (isSwitchingTarget)
+            {
+                _switchingCard = card;
+                _switchingSubLabel = lblSub;
+            }
 
             card.SizeChanged += delegate
             {
@@ -1035,7 +1244,7 @@ namespace RiotKirikae
             lblPrimary.MouseUp += onUp;
             lblSub.MouseUp += onUp;
 
-            EventHandler hoverEnter = delegate { isHovered = true; card.Invalidate(); };
+            EventHandler hoverEnter = delegate { if (_isSwitching) return; isHovered = true; card.Invalidate(); };
             EventHandler hoverLeave = delegate { isHovered = false; card.Invalidate(); };
             card.MouseEnter += hoverEnter;
             lblPrimary.MouseEnter += hoverEnter;
@@ -1045,6 +1254,87 @@ namespace RiotKirikae
             card.Controls.Add(lblPrimary);
             card.Controls.Add(lblSub);
             return card;
+        }
+
+        // Amber "switching in progress" card: pulsing border + light sweep + breathing status dot
+        private void PaintSwitchingCard(Graphics g, Panel card, Rectangle r)
+        {
+            Color sw = Theme.Switching;
+            bool animate = _switchAnimTimer != null && _switchAnimTimer.Enabled;
+            double t = (Environment.TickCount & int.MaxValue) / 1000.0;
+            float pulse = animate ? (float)((Math.Sin(t * Math.PI * 2.0 / 1.4) + 1.0) / 2.0) : 1f;
+
+            using (GraphicsPath path = Theme.RoundedRect(r, 10))
+            {
+                using (SolidBrush fill = new SolidBrush(Theme.Mix(Theme.BgSurface, sw, Theme.IsLightTheme ? 0.08f : 0.07f)))
+                {
+                    g.FillPath(fill, path);
+                }
+
+                int borderAlpha = animate ? (int)(120 + 100 * pulse) : 220;
+                using (Pen pen = new Pen(Color.FromArgb(borderAlpha, sw), 1.6f))
+                {
+                    g.DrawPath(pen, path);
+                }
+
+                if (animate && card.Width > 0 && card.Height > 0)
+                {
+                    int period = Math.Max(2, card.Width * 2);
+                    float offset = (float)((t / 1.6) % 1.0) * period;
+                    Color bright = Theme.IsLightTheme ? sw : Theme.Mix(sw, Color.White, 0.35f);
+                    using (LinearGradientBrush lg = new LinearGradientBrush(
+                        new Rectangle(0, 0, period, card.Height), Color.Transparent, Color.Transparent, 0f))
+                    {
+                        ColorBlend cb = new ColorBlend(5);
+                        cb.Colors = new Color[]
+                        {
+                            Color.FromArgb(0, sw), Color.FromArgb(0, sw), Color.FromArgb(255, bright),
+                            Color.FromArgb(0, sw), Color.FromArgb(0, sw)
+                        };
+                        cb.Positions = new float[] { 0f, 0.38f, 0.5f, 0.62f, 1f };
+                        lg.InterpolationColors = cb;
+                        lg.WrapMode = WrapMode.Tile;
+                        lg.TranslateTransform(offset - card.Width, 0f);
+                        using (Pen shimmer = new Pen(lg, 2.2f))
+                        {
+                            g.DrawPath(shimmer, path);
+                        }
+                    }
+                }
+            }
+
+            int dotY = (card.Height - 10) / 2;
+            float glowR = 7f + 3f * pulse;
+            using (SolidBrush glow = new SolidBrush(Color.FromArgb((int)(35 + 55 * pulse), sw)))
+            {
+                g.FillEllipse(glow, 20f - glowR, dotY + 5f - glowR, glowR * 2f, glowR * 2f);
+            }
+            using (SolidBrush dot = new SolidBrush(sw))
+            {
+                g.FillEllipse(dot, 15, dotY, 10, 10);
+            }
+        }
+
+        private void StartSwitchAnimation()
+        {
+            if (!Theme.AnimationsEnabled()) return;
+            if (_switchAnimTimer == null)
+            {
+                _switchAnimTimer = new System.Windows.Forms.Timer { Interval = 33 };
+                _switchAnimTimer.Tick += delegate
+                {
+                    if (Visible && _switchingCard != null && !_switchingCard.IsDisposed)
+                    {
+                        _switchingCard.Invalidate();
+                    }
+                };
+            }
+            _switchAnimTimer.Start();
+        }
+
+        private void StopSwitchAnimation()
+        {
+            if (_switchAnimTimer != null) _switchAnimTimer.Stop();
         }
         private static Color GetRankTierColor(string rank)
         {
@@ -1160,7 +1450,7 @@ namespace RiotKirikae
                     acc.HasSavedSession = true;
                     string id = RiotService.GetCurrentLoggedInRiotId();
                     if (!string.IsNullOrEmpty(id)) acc.RiotId = id;
-                    CryptoStore.SaveAccounts(_accounts);
+                    SaveAccountsSafe(true);
                     RefreshList();
                     if (_showBalloon != null) _showBalloon("Riot Akakiri", acc.GetPrimaryTitle() + " のセッションを更新しました。", ToolTipIcon.Info);
                 }
@@ -1183,7 +1473,7 @@ namespace RiotKirikae
                 {
                     _accounts.RemoveAt(index);
                     _accounts.Insert(index - 1, acc);
-                    CryptoStore.SaveAccounts(_accounts);
+                    SaveAccountsSafe(true);
                     RefreshList();
                 }));
             }
@@ -1193,7 +1483,7 @@ namespace RiotKirikae
                 {
                     _accounts.RemoveAt(index);
                     _accounts.Insert(index + 1, acc);
-                    CryptoStore.SaveAccounts(_accounts);
+                    SaveAccountsSafe(true);
                     RefreshList();
                 }));
             }
@@ -1213,7 +1503,7 @@ namespace RiotKirikae
                     {
                         CryptoStore.DeleteSession(acc.Id);
                         _accounts.Remove(acc);
-                        CryptoStore.SaveAccounts(_accounts);
+                        SaveAccountsSafe(true);
                         RefreshList();
                         AdjustHeight();
                     }
@@ -1241,7 +1531,7 @@ namespace RiotKirikae
 
             if (_settings.ConfirmInGame)
             {
-                GameStateCheckResult check = RiotService.CheckActiveGameState();
+                GameStateCheckResult check = RiotService.CheckActiveGameState(_settings);
                 if (check.IsBusy)
                 {
                     _suppressDeactivate = true;
@@ -1261,6 +1551,9 @@ namespace RiotKirikae
             }
 
             _isSwitching = true;
+            _switchingAccountId = acc.Id;
+            StartSwitchAnimation();
+            RefreshList();
             ShowStatusBanner("切り替え準備中...");
 
             Thread worker = new Thread(delegate()
@@ -1270,18 +1563,27 @@ namespace RiotKirikae
                 BeginInvoke((Action)delegate
                 {
                     _isSwitching = false;
+                    _switchingAccountId = "";
+                    StopSwitchAnimation();
                     HideStatusBanner();
 
                     if (res.Success)
                     {
                         _settings.LastActiveAccountId = acc.Id;
-                        if (!string.IsNullOrEmpty(res.DetectedRiotId)) _detectedRiotId = res.DetectedRiotId;
-                        CryptoStore.SaveAccounts(_accounts);
+                        // If the Riot ID could not be detected yet, clear the stale (previous account) ID
+                        // so the card falls back to LastActiveAccountId instead of re-highlighting the old account.
+                        _detectedRiotId = !string.IsNullOrEmpty(res.DetectedRiotId) ? res.DetectedRiotId : "";
+                        SaveAccountsSafe(true);
                         CryptoStore.SaveSettings(_settings);
                         RefreshList();
                         if (_showBalloon != null) _showBalloon("Riot Akakiri", res.Message, ToolTipIcon.Info);
                     }
-                    else if (!res.Cancelled)
+                    else
+                    {
+                        RefreshList();
+                    }
+
+                    if (!res.Success && !res.Cancelled)
                     {
                         _suppressDeactivate = true;
                         try { ModernDialog.Show(this, res.Message, "切り替えエラー", MessageBoxButtons.OK, MessageBoxIcon.Error); }
@@ -1298,7 +1600,7 @@ namespace RiotKirikae
             _suppressDeactivate = true;
             try
             {
-                using (AddAccountForm dlg = new AddAccountForm(_settings, editing))
+                using (AddAccountForm dlg = new AddAccountForm(_settings, _accounts, editing))
                 {
                     if (dlg.ShowDialog(this) == DialogResult.OK && dlg.ResultAccount != null)
                     {
@@ -1311,7 +1613,7 @@ namespace RiotKirikae
                                 CryptoStore.SaveSettings(_settings);
                             }
                         }
-                        CryptoStore.SaveAccounts(_accounts);
+                        SaveAccountsSafe(true);
                         _detectedRiotId = RiotService.GetCurrentLoggedInRiotId();
                         RefreshList();
                         AdjustHeight();
@@ -1374,7 +1676,7 @@ namespace RiotKirikae
             _lblHeaderTitle.Text = "\u8A2D\u5B9A";
             _btnSettings.GlyphType = "back";
             _btnSettings.Invalidate();
-            _btnAdd.Visible = false; _btnRefreshRanks.Visible = false; _listPanel.Visible = false; _gameBarPanel.Visible = false; _settingsPanel.Visible = true;
+            _btnAdd.Visible = false; _btnRefreshRanks.Visible = false; _listPanel.Visible = false; _gameBarPanel.Visible = false; if (_updateBarPanel != null) _updateBarPanel.Visible = false; _settingsPanel.Visible = true;
             BuildInlineSettingsPanel(0);
             AdjustHeight();
         }
@@ -1384,7 +1686,7 @@ namespace RiotKirikae
             if (_settingsActionBar != null) _settingsActionBar.Visible = false;
             _lblHeaderTitle.Text = "Riot Akakiri";
             _btnSettings.GlyphType = "gear"; _btnSettings.Invalidate();
-            _btnAdd.Visible = true; _btnRefreshRanks.Visible = true; _settingsPanel.Visible = false; _listPanel.Visible = true;
+            _btnAdd.Visible = true; _btnRefreshRanks.Visible = true; _settingsPanel.Visible = false; _listPanel.Visible = true; if (_updateBarPanel != null) _updateBarPanel.Visible = _updateBarShown;
             RefreshGameBar(); RefreshList(); AdjustHeight();
         }
         private void ApplyCurrentThemeToUi()
@@ -1394,6 +1696,8 @@ namespace RiotKirikae
             if (_listPanel != null) _listPanel.BackColor = Theme.BgWindow;
             if (_settingsPanel != null) _settingsPanel.BackColor = Theme.BgWindow;
             if (_gameBarPanel != null) _gameBarPanel.BackColor = Theme.BgElevated;
+            if (_updateBarPanel != null) _updateBarPanel.BackColor = Theme.ActiveGreenBg;
+            if (_lblUpdateText != null) _lblUpdateText.ForeColor = Theme.TextPrimary;
             if (_lblHeaderTitle != null) _lblHeaderTitle.ForeColor = Theme.TextPrimary;
             if (_lblFooterGame != null) _lblFooterGame.ForeColor = Theme.TextMuted;
             if (_settingsActionBar != null) _settingsActionBar.BackColor = Theme.BgElevated;
@@ -1402,7 +1706,7 @@ namespace RiotKirikae
             Theme.RefreshScrollBarTheme(_settingsPanel);
             foreach (Control c in Controls)
             {
-                if (c != _listPanel && c != _settingsPanel && c != _gameBarPanel)
+                if (c != _listPanel && c != _settingsPanel && c != _gameBarPanel && c != _updateBarPanel && c != _lblStatus)
                 {
                     c.BackColor = (c.Dock == DockStyle.Bottom) ? Theme.BgElevated : Theme.BgWindow;
                     foreach (Control ch in c.Controls)
@@ -1759,6 +2063,18 @@ namespace RiotKirikae
                 Size = new Size(cw, 28)
             };
             chkAutoStart.CheckedChanged += delegate { MarkSettingsDirty(); }; _settingsPanel.Controls.Add(chkAutoStart);
+            y += 32;
+
+            ModernToggle chkAutoUpdate = new ModernToggle
+            {
+                Tag = "settings_full",
+                Text = "起動時にアップデートを自動確認する",
+                Checked = _settings.AutoCheckUpdates,
+                Location = new Point(16, y),
+                Size = new Size(cw, 28)
+            };
+            chkAutoUpdate.CheckedChanged += delegate { MarkSettingsDirty(); };
+            _settingsPanel.Controls.Add(chkAutoUpdate);
             y += 38;
 
             // 5. Riot Client path
@@ -1818,7 +2134,19 @@ namespace RiotKirikae
             };
             btnLogDir.Click += delegate { try { Process.Start("explorer.exe", Logger.LogDir); } catch { } };
             _settingsPanel.Controls.Add(btnLogDir);
-            y += 42;
+            y += 36;
+
+            ModernButton btnCheckUpdate = new ModernButton
+            {
+                Text = "アップデートを確認",
+                Font = Theme.FontSmall,
+                CornerRadius = 6,
+                Location = new Point(16, y),
+                Size = new Size(148, 28)
+            };
+            btnCheckUpdate.Click += delegate { TriggerManualUpdateCheck(); };
+            _settingsPanel.Controls.Add(btnCheckUpdate);
+            y += 40;
 
             // Save action invoked by footer action bar
             _saveSettingsAction = delegate
@@ -1845,6 +2173,7 @@ namespace RiotKirikae
                 _settings.RankOrder = new List<string>(curRankOrder);
                 _settings.ConfirmInGame = chkConfirmInGame.Checked;
                 _settings.StartWithWindows = chkAutoStart.Checked;
+                _settings.AutoCheckUpdates = chkAutoUpdate.Checked;
                 _settings.RiotClientPath = txtRiotPath.Text.Trim();
 
                 CryptoStore.SaveSettings(_settings);
@@ -1856,7 +2185,7 @@ namespace RiotKirikae
 
             Label lblVerFoot = new Label
             {
-                Text = "Riot Akakiri v" + Application.ProductVersion,
+                Text = "Riot Akakiri v" + UpdateService.GetCurrentVersionString(),
                 Font = Theme.FontSmall,
                 ForeColor = Theme.TextMuted,
                 BackColor = Color.Transparent,
@@ -1928,7 +2257,7 @@ namespace RiotKirikae
                             {
                                 BeginInvoke((Action)delegate
                                 {
-                                    CryptoStore.SaveAccounts(_accounts);
+                                    SaveAccountsSafe(false);
                                     if (!_isSettingsView)
                                     {
                                         RefreshList();
@@ -1946,7 +2275,7 @@ namespace RiotKirikae
                 {
                     _isFetchingRanks = false;
                     _btnRefreshRanks.Enabled = true;
-                    CryptoStore.SaveAccounts(_accounts);
+                    SaveAccountsSafe(false);
                     if (!_isSettingsView)
                     {
                         RefreshList();
@@ -1970,10 +2299,224 @@ namespace RiotKirikae
             worker.Start();
         }
 
+        private void ShowUpdateBanner(UpdateInfo info)
+        {
+            if (info == null || !info.IsUpdateAvailable || _updateBarPanel == null) return;
+            _availableUpdate = info;
+            _updateBarShown = true;
+            _lblUpdateText.Text = "新しいバージョン v" + info.LatestVersion + " が利用可能です";
+            _updateBarPanel.Visible = !_isSettingsView;
+            AdjustHeight();
+        }
+
+        private void HideUpdateBanner()
+        {
+            _updateBarShown = false;
+            if (_updateBarPanel != null)
+            {
+                _updateBarPanel.Visible = false;
+            }
+            AdjustHeight();
+        }
+
+        public void TriggerManualUpdateCheck()
+        {
+            CheckForUpdatesAsync(true);
+        }
+
+        private void CheckForUpdatesAsync(bool isManual)
+        {
+            if (_isCheckingUpdate || _isUpdating) return;
+            _isCheckingUpdate = true;
+            if (isManual)
+            {
+                ShowStatusBanner("アップデートを確認中...");
+            }
+
+            Thread worker = new Thread(delegate()
+            {
+                UpdateCheckResult res = UpdateService.CheckForUpdate();
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        _isCheckingUpdate = false;
+                        if (isManual && !_isUpdating && !_isSwitching)
+                        {
+                            HideStatusBanner();
+                        }
+
+                        if (res != null && res.Success && res.Update != null && res.Update.IsUpdateAvailable)
+                        {
+                            ShowUpdateBanner(res.Update);
+                            if (isManual)
+                            {
+                                PromptAndApplyUpdate(res.Update);
+                            }
+                        }
+                        else if (isManual)
+                        {
+                            _suppressDeactivate = true;
+                            try
+                            {
+                                if (res != null && res.Success)
+                                {
+                                    ModernDialog.Show(
+                                        this,
+                                        "現在のバージョン (v" + UpdateService.GetCurrentVersionString() + ") は最新です。",
+                                        "アップデート確認",
+                                        MessageBoxButtons.OK,
+                                        MessageBoxIcon.Information);
+                                }
+                                else
+                                {
+                                    string err = (res != null && !string.IsNullOrEmpty(res.ErrorMessage))
+                                        ? res.ErrorMessage
+                                        : "GitHub へ接続できませんでした。";
+                                    ModernDialog.Show(
+                                        this,
+                                        "アップデートの確認に失敗しました:\n" + err,
+                                        "アップデート確認エラー",
+                                        MessageBoxButtons.OK,
+                                        MessageBoxIcon.Warning);
+                                }
+                            }
+                            finally { _suppressDeactivate = false; }
+                        }
+                    });
+                }
+                catch { }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        public void PromptAndApplyUpdate(UpdateInfo info)
+        {
+            if (info == null || !info.IsUpdateAvailable || _isUpdating || _isSwitching) return;
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("新しいバージョンが見つかりました。\n\n");
+            sb.Append("現在: v").Append(info.CurrentVersion).Append("\n");
+            sb.Append("最新: v").Append(info.LatestVersion);
+
+            if (!string.IsNullOrWhiteSpace(info.ReleaseNotes))
+            {
+                string notes = info.ReleaseNotes.Trim().Replace("\r\n", "\n");
+                if (notes.Length > 240)
+                {
+                    notes = notes.Substring(0, 240) + "...";
+                }
+                sb.Append("\n\n更新内容:\n").Append(notes);
+            }
+
+            sb.Append("\n\n今すぐダウンロードしてアップデートしますか？\n（完了後に自動で再起動します）");
+
+            _suppressDeactivate = true;
+            DialogResult dr;
+            try
+            {
+                dr = ModernDialog.Show(
+                    this,
+                    sb.ToString(),
+                    "アップデートの確認",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+            }
+            finally { _suppressDeactivate = false; }
+
+            if (dr != DialogResult.Yes) return;
+
+            if (!UpdateService.CanWriteToExecutableDirectory(Application.ExecutablePath))
+            {
+                _suppressDeactivate = true;
+                try
+                {
+                    DialogResult openDr = ModernDialog.Show(
+                        this,
+                        "現在のインストール先フォルダへの書き込み権限がないため、自動更新できません。\nGitHub のダウンロードページをブラウザで開きますか？",
+                        "書き込み権限エラー",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    if (openDr == DialogResult.Yes)
+                    {
+                        try { Process.Start(info.ReleasePageUrl); } catch { }
+                    }
+                }
+                finally { _suppressDeactivate = false; }
+                return;
+            }
+
+            _isUpdating = true;
+            HideUpdateBanner();
+            ShowStatusBanner("アップデートをダウンロード中...");
+
+            Thread worker = new Thread(delegate()
+            {
+                try
+                {
+                    string verifiedExe = UpdateService.DownloadAndVerifyUpdate(info, delegate(int pct, long read, long total)
+                    {
+                        if (pct >= 0)
+                        {
+                            UpdateStatusBannerSafe("アップデートをダウンロード中... " + pct + "%");
+                        }
+                        else
+                        {
+                            UpdateStatusBannerSafe("アップデートをダウンロード中... (" + (read / 1024) + " KB)");
+                        }
+                    });
+
+                    UpdateStatusBannerSafe("アップデートを適用して再起動中...");
+                    UpdateService.LaunchUpdateHelper(verifiedExe);
+
+                    if (IsDisposed) return;
+                    BeginInvoke((Action)delegate
+                    {
+                        if (_onExitRequested != null) _onExitRequested();
+                        else Application.Exit();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("Apply update failed", ex);
+                    if (IsDisposed) return;
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _isUpdating = false;
+                            HideStatusBanner();
+                            ShowUpdateBanner(info);
+                            _suppressDeactivate = true;
+                            try
+                            {
+                                ModernDialog.Show(
+                                    this,
+                                    "アップデートのダウンロードまたは適用に失敗しました:\n" + ex.Message,
+                                    "アップデートエラー",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Error);
+                            }
+                            finally { _suppressDeactivate = false; }
+                        });
+                    }
+                    catch { }
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
         private void ShowStatusBanner(string text)
         {
             _statusShown = true;
             _lblStatus.Text = text;
+            if (_isSwitching && _switchingSubLabel != null && !_switchingSubLabel.IsDisposed)
+            {
+                _switchingSubLabel.Text = text;
+            }
             _lblStatus.Height = 30;
             _lblStatus.Visible = true;
             AdjustHeight();

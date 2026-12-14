@@ -25,7 +25,7 @@
     <a href="#-主な機能">主な機能</a> •
     <a href="#-使い方初めての方へ">使い方</a> •
     <a href="#-よくある質問-faq">FAQ</a> •
-    <a href="#-ビルド・自動リリース">開発・ビルド</a>
+    <a href="#-ビルド">ビルド</a>
   </p>
 </div>
 
@@ -45,6 +45,8 @@
   PC にインストールされている Riot タイトル（League of Legends / TFT / VALORANT / LoR / 2XKO）を自動判別し、上部のゲームバーに表示します。選んだゲームをそのまま直接起動できます（`--allow-direct-launch` 対応・設定で表示カスタマイズ可能）。
 - **🏆 全アカウントのランク情報を一括取得**
   ヘッダーの更新ボタン（`↻`）から、登録済みアカウントの **LoL / TFT** ランクを API キー不要で一括取得し、各カードに表示・保存します（任意で HenrikDev API キーを設定すれば VALORANT にも対応）。
+- **🔄 GitHub Releases 自動アップデート**
+  起動時・定期実行・メニュー（「アップデートを確認」）から最新の GitHub Release を確認し、SHA256 チェックサム検証のうえで安全に自動更新・再起動します。
 - **🪶 省メモリ・タスクトレイ常駐**
   単体 EXE（約 150 KB・追加ランタイム不要）。「×」でタスクトレイに格納すると自動でワーキングセットを解放し、常駐時のメモリ消費を数 MB に抑えます。
 - **🛡️ 誤切り替え防止＆快適設計**
@@ -128,9 +130,8 @@ Riot の仕様上、VALORANT のランク取得には API キーが必要です�
 
 ---
 
-## 🛠️ ビルド・自動リリース
+## 🛠️ ビルド
 
-### ローカルでのビルド
 Visual Studio は不要です。Windows 標準の .NET Framework コンパイラ（`csc.exe`）だけでビルドできます。
 
 ```bat
@@ -138,13 +139,3 @@ build.bat
 ```
 
 成功すると `dist\RiotAkakiri.exe` が生成されます。
-
-### GitHub Actions による自動 Release
-`.github/workflows/release.yml` により、`v*` タグを push するだけで Windows ランナー上で自動ビルドされ、GitHub Releases に `RiotAkakiri.exe` と `SHA256SUMS.txt` が自動添付されます。
-
-```bash
-git tag v1.0.1
-git push origin v1.0.1
-```
-
-GitHub の **Actions → Build & Release Riot Akakiri → Run workflow** から手動実行することもできます。

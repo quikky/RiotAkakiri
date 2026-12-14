@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
@@ -10,6 +11,7 @@ namespace RiotKirikae
     {
         private readonly AccountEntry _editingAccount;
         private readonly AppSettings _settings;
+        private readonly List<AccountEntry> _allAccounts;
 
         private ModernTextBox _txtDisplayName;
         private ModernTextBox _txtNote;
@@ -23,9 +25,10 @@ namespace RiotKirikae
         public AccountEntry ResultAccount { get; private set; }
         public bool IsBusy { get; private set; }
 
-        public AddAccountForm(AppSettings settings, AccountEntry editingAccount)
+        public AddAccountForm(AppSettings settings, List<AccountEntry> allAccounts, AccountEntry editingAccount)
         {
             _settings = settings;
+            _allAccounts = allAccounts;
             _editingAccount = editingAccount;
             InitializeUi();
         }
@@ -257,6 +260,7 @@ namespace RiotKirikae
             {
                 SwitchResult res = RiotService.LoginAndCaptureNewAccount(
                     acc,
+                    _allAccounts,
                     _settings,
                     UpdateStatusSafe,
                     delegate { return _cancelRequested; });
