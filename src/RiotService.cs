@@ -426,13 +426,12 @@ namespace RiotKirikae
         {
             if (string.IsNullOrWhiteSpace(content)) return false;
 
-            Match directSsid = Regex.Match(
+            MatchCollection directTokens = Regex.Matches(
                 content,
-                @"(?m)^\s*ssid\s*:\s*(?:""([^""]*)""|'([^']*)'|([^\s#]+))");
-            if (directSsid.Success)
+                @"(?m)^\s*(?:refresh_token|refresh_tokens_session_id|ssid)\s*:\s*(.*)$");
+            foreach (Match directMatch in directTokens)
             {
-                string directVal = !string.IsNullOrEmpty(directSsid.Groups[1].Value) ? directSsid.Groups[1].Value
-                    : (!string.IsNullOrEmpty(directSsid.Groups[2].Value) ? directSsid.Groups[2].Value : directSsid.Groups[3].Value);
+                string directVal = UnquoteYamlScalar(directMatch.Groups[1].Value);
                 if (IsMeaningfulYamlValue(directVal))
                 {
                     return true;
@@ -1987,7 +1986,21 @@ namespace RiotKirikae
             {
                 if (statusCallback != null) statusCallback("ログインを検知しました。セッションを保存中...");
                 // Give Riot Client time to flush PrivateSettings.yaml and Sessions/
-                Thread.Sleep(2000);
+                Thread.Sleep(1000);
+                for (int i = 0; i < 8; i++)
+                {
+                    if (isCancelled != null && isCancelled()) break;
+                    if (HasValidLocalSessionFile()) break;
+                    Thread.Sleep(500);
+                }
+
+                if (isCancelled != null && isCancelled())
+                {
+                    res.Success = false;
+                    res.Cancelled = true;
+                    res.Message = "ログイン待機をキャンセルしました。";
+                    return res;
+                }
 
                 account.RiotId = riotId;
                 account.HasSavedSession = SnapshotCurrentSession(account.Id, settings);
