@@ -920,11 +920,38 @@ namespace RiotKirikae
             _gameBarPanel.ResumeLayout();
         }
 
+        private static int BeginScrollPanelRebuild(Panel panel)
+        {
+            if (panel == null) return 0;
+            int savedScrollY = -panel.AutoScrollPosition.Y;
+            panel.SuspendLayout();
+            panel.AutoScroll = false;
+            panel.Controls.Clear();
+            panel.AutoScrollPosition = new Point(0, 0);
+            return savedScrollY;
+        }
+
+        private static void EndScrollPanelRebuild(Panel panel, int restoreScrollY, Action afterLayout)
+        {
+            if (panel == null) return;
+            panel.AutoScroll = true;
+            panel.HorizontalScroll.Maximum = 0;
+            panel.HorizontalScroll.Enabled = false;
+            panel.HorizontalScroll.Visible = false;
+            Theme.RefreshScrollBarTheme(panel);
+            panel.ResumeLayout(true);
+            panel.PerformLayout();
+            if (afterLayout != null) afterLayout();
+            if (restoreScrollY > 0 && panel.Visible)
+            {
+                panel.AutoScrollPosition = new Point(0, restoreScrollY);
+            }
+        }
+
         public void RefreshList()
         {
             RefreshGameBar();
-            _listPanel.SuspendLayout();
-            _listPanel.Controls.Clear();
+            int savedScrollY = BeginScrollPanelRebuild(_listPanel);
             _accountCards.Clear();
             _switchingCard = null;
             _switchingSubLabel = null;
@@ -971,8 +998,7 @@ namespace RiotKirikae
                 }
             }
 
-            _listPanel.ResumeLayout();
-            UpdateCardWidths();
+            EndScrollPanelRebuild(_listPanel, _accounts.Count > 0 ? savedScrollY : 0, UpdateCardWidths);
         }
 
         private bool IsAccountActive(AccountEntry acc)
@@ -1733,11 +1759,8 @@ namespace RiotKirikae
 
         private void BuildInlineSettingsPanel(int preserveScrollY = -1)
         {
-            int savedScrollY = preserveScrollY >= 0 ? preserveScrollY : (_settingsPanel != null ? -_settingsPanel.AutoScrollPosition.Y : 0);
-            _settingsPanel.SuspendLayout();
-            _settingsPanel.AutoScroll = false;
-            _settingsPanel.Controls.Clear();
-            _settingsPanel.AutoScrollPosition = new Point(0, 0);
+            int currentScrollY = BeginScrollPanelRebuild(_settingsPanel);
+            int savedScrollY = preserveScrollY >= 0 ? preserveScrollY : currentScrollY;
             _settingsPanel.BackColor = Theme.BgWindow;
 
             int cw = Math.Max(260, (_settingsPanel.ClientSize.Width > 100 ? _settingsPanel.ClientSize.Width : Width) - 36);
@@ -2194,13 +2217,7 @@ namespace RiotKirikae
             };
             _settingsPanel.Controls.Add(lblVerFoot);
 
-            _settingsPanel.AutoScroll = true;
-            _settingsPanel.ResumeLayout();
-            LayoutInlineSettingsControls();
-            if (savedScrollY > 0)
-            {
-                _settingsPanel.AutoScrollPosition = new Point(0, savedScrollY);
-            }
+            EndScrollPanelRebuild(_settingsPanel, savedScrollY, LayoutInlineSettingsControls);
         }
 
         private void LayoutInlineSettingsControls()
