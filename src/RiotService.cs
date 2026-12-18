@@ -1805,6 +1805,148 @@ namespace RiotKirikae
             return "";
         }
 
+        public static bool IsAlreadyLoggedInAs(AccountEntry target)
+        {
+            return IsAlreadyLoggedInAs(target, GetCurrentLoggedInRiotId());
+        }
+
+        internal static bool IsAlreadyLoggedInAs(AccountEntry target, string detectedRiotId)
+        {
+            if (target == null || string.IsNullOrWhiteSpace(target.RiotId) || string.IsNullOrWhiteSpace(detectedRiotId))
+            {
+                return false;
+            }
+            return string.Equals(detectedRiotId.Trim(), target.RiotId.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool CanLaunchWithoutSwitching(AccountEntry target, string detectedRiotId)
+        {
+            if (!IsAlreadyLoggedInAs(target, detectedRiotId)) return false;
+            return CanLaunchWithoutSwitching(target, detectedRiotId, CryptoStore.HasSavedSession(target.Id), HasValidLocalSessionFile());
+        }
+
+        internal static bool CanLaunchWithoutSwitching(
+            AccountEntry target,
+            string detectedRiotId,
+            bool hasSavedSession,
+            bool hasValidLocalSessionFile)
+        {
+            if (!IsAlreadyLoggedInAs(target, detectedRiotId)) return false;
+            return hasSavedSession || hasValidLocalSessionFile;
+        }
+
+        public static SwitchResult LaunchGameForCurrentAccount(
+            AccountEntry target,
+            AppSettings settings,
+            string verifiedRiotId,
+            Action<string> statusCallback)
+        {
+            return LaunchGameForCurrentAccountCore(
+                target,
+                settings,
+                verifiedRiotId,
+                ResolveRiotClientPath(settings),
+                GetCurrentLoggedInRiotId,
+                delegate { return IsProcessRunning("RiotClientServices"); },
+                HasValidLocalSessionFile,
+                delegate(string id) { return SnapshotCurrentSession(id, settings); },
+                StartRiotClient,
+                statusCallback);
+        }
+
+        internal static SwitchResult LaunchGameForCurrentAccountCore(
+            AccountEntry target,
+            AppSettings settings,
+            string verifiedRiotId,
+            string riotExe,
+            Func<string> getCurrentRiotId,
+            Func<bool> isRiotClientRunning,
+            Func<bool> hasValidLocalSession,
+            Func<string, bool> snapshotSession,
+            Action<string, string> startRiotClient,
+            Action<string> statusCallback)
+        {
+            SwitchResult result = new SwitchResult();
+            if (string.IsNullOrEmpty(riotExe))
+            {
+                result.Success = false;
+                result.Message = "RiotClientServices.exe が見つかりません。設定画面からパスを指定してください。";
+                return result;
+            }
+
+            try
+            {
+                string currentId = getCurrentRiotId != null ? getCurrentRiotId() : "";
+                if (!string.IsNullOrWhiteSpace(currentId))
+                {
+                    currentId = currentId.Trim();
+                    if (!IsAlreadyLoggedInAs(target, currentId))
+                    {
+                        result.Success = false;
+                        result.Message = "現在 Riot Client にログイン中のアカウント (" + currentId + ") が変わったため起動を中止しました。もう一度お試しください。";
+                        return result;
+                    }
+                }
+                else
+                {
+                    if (!IsAlreadyLoggedInAs(target, verifiedRiotId))
+                    {
+                        result.Success = false;
+                        result.Message = "Riot Client のログイン状態を確認できませんでした。もう一度お試しください。";
+                        return result;
+                    }
+                    if (isRiotClientRunning != null && !isRiotClientRunning())
+                    {
+                        result.Success = false;
+                        result.Message = "Riot Client が終了したため起動を中止しました。もう一度お試しください。";
+                        return result;
+                    }
+                    currentId = verifiedRiotId.Trim();
+                }
+
+                if (hasValidLocalSession != null && hasValidLocalSession() && snapshotSession != null)
+                {
+                    if (snapshotSession(target.Id))
+                    {
+                        target.HasSavedSession = true;
+                    }
+                }
+
+                GameOption game = GameOption.FindById(settings != null ? settings.LaunchGameId : "none");
+                string args = BuildLaunchArgs(game);
+
+                if (statusCallback != null)
+                {
+                    statusCallback((game != null && !string.IsNullOrEmpty(game.LaunchProduct))
+                        ? (game.Label + " を起動中...")
+                        : "Riot Client を起動中...");
+                }
+
+                Logger.Info("Already logged in as " + currentId + "; launching directly without closing Riot Client: " + riotExe + " " + args);
+                if (startRiotClient != null)
+                {
+                    startRiotClient(riotExe, args);
+                }
+
+                target.RiotId = currentId;
+                target.LastUsedUtc = DateTime.UtcNow.ToString("o");
+                result.Success = true;
+                result.DetectedRiotId = currentId;
+                result.SessionSaved = target.HasSavedSession;
+                result.Message = (game != null && !string.IsNullOrEmpty(game.LaunchProduct))
+                    ? (currentId + " で " + game.Label + " を起動しました。")
+                    : (currentId + " はすでにログイン中です。Riot Client を表示しました。");
+                return result;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("LaunchGameForCurrentAccount failed", ex);
+                result.Success = false;
+                result.Message = "起動中にエラーが発生しました: " + ex.Message;
+                return result;
+            }
+        }
+
         public static SwitchResult SwitchToAccount(
             AccountEntry target,
             List<AccountEntry> allAccounts,
@@ -1824,7 +1966,14 @@ namespace RiotKirikae
             try
             {
                 // Verify who is actually logged in BEFORE closing Riot Client (local API is unavailable once closed)
-                string verifiedSaveAccountId = ResolveVerifiedAutoSaveAccountId(allAccounts, settings, target != null ? target.Id : null);
+                string currentLoggedInRiotId = GetCurrentLoggedInRiotId();
+                if (CanLaunchWithoutSwitching(target, currentLoggedInRiotId))
+                {
+                    return LaunchGameForCurrentAccount(target, settings, currentLoggedInRiotId, statusCallback);
+                }
+
+                string verifiedSaveAccountId = ResolveVerifiedAutoSaveAccountId(
+                    allAccounts, settings, target != null ? target.Id : null, currentLoggedInRiotId);
 
                 // 1. Stop Riot Client first so file locks are released (matching RiotSwitcher)
                 if (statusCallback != null) statusCallback("Riot Client を終了中...");

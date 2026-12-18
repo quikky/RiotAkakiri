@@ -1555,7 +1555,14 @@ namespace RiotKirikae
         {
             if (_isSwitching) return;
 
-            if (_settings.ConfirmInGame)
+            string liveRiotId = RiotService.GetCurrentLoggedInRiotId();
+            if (!string.IsNullOrEmpty(liveRiotId))
+            {
+                _detectedRiotId = liveRiotId;
+            }
+            bool isSameAccountLaunch = RiotService.CanLaunchWithoutSwitching(acc, liveRiotId);
+
+            if (!isSameAccountLaunch && _settings.ConfirmInGame)
             {
                 GameStateCheckResult check = RiotService.CheckActiveGameState(_settings);
                 if (check.IsBusy)
@@ -1577,14 +1584,27 @@ namespace RiotKirikae
             }
 
             _isSwitching = true;
-            _switchingAccountId = acc.Id;
-            StartSwitchAnimation();
-            RefreshList();
-            ShowStatusBanner("切り替え準備中...");
+            if (isSameAccountLaunch)
+            {
+                _switchingAccountId = "";
+                GameOption game = GameOption.FindById(_settings != null ? _settings.LaunchGameId : "none");
+                ShowStatusBanner((game != null && !string.IsNullOrEmpty(game.LaunchProduct))
+                    ? (game.Label + " を起動中...")
+                    : "Riot Client を起動中...");
+            }
+            else
+            {
+                _switchingAccountId = acc.Id;
+                StartSwitchAnimation();
+                RefreshList();
+                ShowStatusBanner("切り替え準備中...");
+            }
 
             Thread worker = new Thread(delegate()
             {
-                SwitchResult res = RiotService.SwitchToAccount(acc, _accounts, _settings, UpdateStatusBannerSafe, delegate { return false; });
+                SwitchResult res = isSameAccountLaunch
+                    ? RiotService.LaunchGameForCurrentAccount(acc, _settings, liveRiotId, UpdateStatusBannerSafe)
+                    : RiotService.SwitchToAccount(acc, _accounts, _settings, UpdateStatusBannerSafe, delegate { return false; });
                 if (IsDisposed) return;
                 BeginInvoke((Action)delegate
                 {
@@ -1603,6 +1623,22 @@ namespace RiotKirikae
                         CryptoStore.SaveSettings(_settings);
                         RefreshList();
                         if (_showBalloon != null) _showBalloon("Riot Akakiri", res.Message, ToolTipIcon.Info);
+
+                        if (isSameAccountLaunch && !string.IsNullOrEmpty(res.Message))
+                        {
+                            ShowStatusBanner(res.Message);
+                            System.Windows.Forms.Timer hideTimer = new System.Windows.Forms.Timer { Interval = 2400 };
+                            hideTimer.Tick += delegate
+                            {
+                                hideTimer.Stop();
+                                hideTimer.Dispose();
+                                if (!IsDisposed && !_isSwitching && !_isFetchingRanks && !_isUpdating)
+                                {
+                                    HideStatusBanner();
+                                }
+                            };
+                            hideTimer.Start();
+                        }
                     }
                     else
                     {
@@ -1612,7 +1648,7 @@ namespace RiotKirikae
                     if (!res.Success && !res.Cancelled)
                     {
                         _suppressDeactivate = true;
-                        try { ModernDialog.Show(this, res.Message, "切り替えエラー", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                        try { ModernDialog.Show(this, res.Message, isSameAccountLaunch ? "起動エラー" : "切り替えエラー", MessageBoxButtons.OK, MessageBoxIcon.Error); }
                         finally { _suppressDeactivate = false; }
                     }
                 });
