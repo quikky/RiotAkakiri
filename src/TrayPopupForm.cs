@@ -151,6 +151,7 @@ namespace RiotKirikae
         private bool _loadFailNoticeShown = false;
         private bool _suppressDeactivate = false;
         private bool _autoHideOnDeactivate = false;
+        private bool _allowClose = false;
         private bool _hasPositioned = false;
         private bool _gameBarShown = false;
         private bool _statusShown = false;
@@ -581,6 +582,26 @@ namespace RiotKirikae
             base.WndProc(ref m);
         }
 
+        public void ForceClose()
+        {
+            _allowClose = true;
+            if (!IsDisposed)
+            {
+                Close();
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
         [DllImport("kernel32.dll")]
         private static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
 
@@ -643,12 +664,14 @@ namespace RiotKirikae
 
         public void ShowCentered()
         {
+            if (IsDisposed) return;
             _autoHideOnDeactivate = false;
             _detectedRiotId = RiotService.GetCurrentLoggedInRiotId();
             RefreshList();
             AdjustHeight();
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             if (!_hasPositioned) { Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2); _hasPositioned = true; }
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Show();
             Activate();
             ShowLoadFailureWarningIfNeeded();
@@ -656,10 +679,12 @@ namespace RiotKirikae
 
         public void ShowAtTray()
         {
+            if (IsDisposed) return;
             _autoHideOnDeactivate = false;
             _detectedRiotId = RiotService.GetCurrentLoggedInRiotId();
             RefreshList();
             AdjustHeight(); if (!_hasPositioned) { Rectangle wa = Screen.PrimaryScreen.WorkingArea; Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2); _hasPositioned = true; }
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Show();
             Activate();
             ShowLoadFailureWarningIfNeeded();

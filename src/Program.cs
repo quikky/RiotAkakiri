@@ -10,9 +10,10 @@ namespace RiotKirikae
     public class TrayAppContext : ApplicationContext
     {
         private readonly NotifyIcon _trayIcon;
-        private readonly TrayPopupForm _popup;
+        private TrayPopupForm _popup;
         private readonly List<AccountEntry> _accounts;
         private readonly AppSettings _settings;
+        private bool _exiting = false;
 
         public TrayAppContext(bool startInTray)
         {
@@ -41,11 +42,31 @@ namespace RiotKirikae
             }
         }
 
+        private TrayPopupForm EnsurePopup()
+        {
+            if (_popup == null || _popup.IsDisposed)
+            {
+                Logger.Warn("TrayPopupForm was disposed; recreating instance.");
+                _popup = new TrayPopupForm(_accounts, _settings, ShowBalloon, ExitApp);
+            }
+            return _popup;
+        }
+
         private void OnTrayMouseClick(object sender, MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left)
             {
-                if (_popup.Visible) { if (_popup.WindowState == FormWindowState.Minimized) _popup.WindowState = FormWindowState.Normal; _popup.BringToFront(); _popup.Activate(); } else { _popup.ShowAtTray(); }
+                TrayPopupForm popup = EnsurePopup();
+                if (popup.Visible)
+                {
+                    if (popup.WindowState == FormWindowState.Minimized) popup.WindowState = FormWindowState.Normal;
+                    popup.BringToFront();
+                    popup.Activate();
+                }
+                else
+                {
+                    popup.ShowAtTray();
+                }
             }
             else if (e.Button == MouseButtons.Right)
             {
@@ -76,40 +97,45 @@ namespace RiotKirikae
                     }
                     item.Click += delegate
                     {
-                        _popup.ShowAtTray();
-                        _popup.TriggerSwitchAccount(captured);
+                        TrayPopupForm popup = EnsurePopup();
+                        popup.ShowAtTray();
+                        popup.TriggerSwitchAccount(captured);
                     };
                     cms.Items.Add(item);
                 }
                 cms.Items.Add(new ToolStripSeparator());
             }
 
-            cms.Items.Add(MakeMenuItem("ウィンドウを開く", false, delegate { _popup.ShowCentered(); }));
+            cms.Items.Add(MakeMenuItem("ウィンドウを開く", false, delegate { EnsurePopup().ShowCentered(); }));
             cms.Items.Add(MakeMenuItem("アカウントを追加...", false, delegate
             {
-                _popup.ShowCentered();
-                _popup.OpenAddAccountDialog(null);
+                TrayPopupForm popup = EnsurePopup();
+                popup.ShowCentered();
+                popup.OpenAddAccountDialog(null);
             }));
             cms.Items.Add(MakeMenuItem("設定...", false, delegate
             {
-                _popup.ShowCentered();
-                _popup.OpenSettingsDialog();
+                TrayPopupForm popup = EnsurePopup();
+                popup.ShowCentered();
+                popup.OpenSettingsDialog();
             }));
-            UpdateInfo availUpdate = (_popup != null) ? _popup.AvailableUpdate : null;
+            UpdateInfo availUpdate = (_popup != null && !_popup.IsDisposed) ? _popup.AvailableUpdate : null;
             if (availUpdate != null && availUpdate.IsUpdateAvailable)
             {
                 cms.Items.Add(MakeMenuItem("アップデート可能 (v" + availUpdate.LatestVersion + ")...", false, delegate
                 {
-                    _popup.ShowCentered();
-                    _popup.PromptAndApplyUpdate(availUpdate);
+                    TrayPopupForm popup = EnsurePopup();
+                    popup.ShowCentered();
+                    popup.PromptAndApplyUpdate(availUpdate);
                 }));
             }
             else
             {
                 cms.Items.Add(MakeMenuItem("アップデートを確認...", false, delegate
                 {
-                    _popup.ShowCentered();
-                    _popup.TriggerManualUpdateCheck();
+                    TrayPopupForm popup = EnsurePopup();
+                    popup.ShowCentered();
+                    popup.TriggerManualUpdateCheck();
                 }));
             }
             cms.Items.Add(MakeMenuItem("ログフォルダを開く", false, delegate
@@ -138,6 +164,8 @@ namespace RiotKirikae
 
         private void ExitApp()
         {
+            if (_exiting) return;
+            _exiting = true;
             Logger.Info("Riot Akakiri exiting.");
             try
             {
@@ -150,7 +178,10 @@ namespace RiotKirikae
             catch { }
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
-            if (!_popup.IsDisposed) _popup.Close();
+            if (_popup != null && !_popup.IsDisposed)
+            {
+                _popup.ForceClose();
+            }
             ExitThread();
         }
     }
